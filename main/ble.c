@@ -552,6 +552,11 @@ static void adv_start(uint8_t instance, const struct ble_hs_adv_fields *fields, 
     if (rc == 0) {
         rc = ble_gap_ext_adv_start(instance, 0, 0);
     }
+    if (rc == 0 && instance == CGM_INSTANCE) {
+        /* Match it against the address a phone tries to connect to. */
+        ESP_LOGI(TAG, "CGM advertising (set %u) from %02X:%02X:%02X:%02X:%02X:%02X", instance, addr[5], addr[4],
+                 addr[3], addr[2], addr[1], addr[0]);
+    }
     if (rc != 0) {
         ESP_LOGE(TAG, "could not advertise (set %u): %d", instance, rc);
     }
@@ -1213,8 +1218,60 @@ static void restore_cgm_irks(void)
     }
 }
 
+/* Diagnostics (bench, 2026-12-05: every connect to the Air failed with 0x3E
+ * and the board logged nothing). A listener sees every GAP event the host
+ * raises, for any set and any link, before the per-set callbacks: if a
+ * connect attempt leaves no line here, the host never heard of it, and the
+ * controller never took the CONNECT_IND. */
+static struct ble_gap_event_listener gap_listener;
+
+static int gap_listen(struct ble_gap_event *e, void *arg)
+{
+    switch (e->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        ESP_LOGI(TAG, "gap: connect, link %u, status %d", e->connect.conn_handle, e->connect.status);
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "gap: disconnect, link %u, reason 0x%x", e->disconnect.conn.conn_handle, e->disconnect.reason);
+        break;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        ESP_LOGI(TAG, "gap: advertising set %u ended, reason %d, link %u", e->adv_complete.instance,
+                 e->adv_complete.reason, e->adv_complete.conn_handle);
+        break;
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        ESP_LOGI(TAG, "gap: encryption, link %u, status %d", e->enc_change.conn_handle, e->enc_change.status);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/* One line on the radio's state, for the log (cgm_app, once a minute). */
+void ble_diag_line(void)
+{
+    if (!synced) {
+        ESP_LOGI(TAG, "radio: not synced");
+        return;
+    }
+    int host_links = 0;
+    for (uint16_t h = 0; h < 32; h++) {
+        struct ble_gap_conn_desc d;
+        host_links += ble_gap_conn_find(h, &d) == 0;
+    }
+    ESP_LOGI(TAG, "radio: pump link %s, CGM links %s/%s, host links %d; pump set %s, CGM set %s%s",
+             pod_conn != BLE_HS_CONN_HANDLE_NONE || medtrum_conn != BLE_HS_CONN_HANDLE_NONE ? "up" : "none",
+             cgm_conns[0] != BLE_HS_CONN_HANDLE_NONE ? "up" : "-", cgm_conns[1] != BLE_HS_CONN_HANDLE_NONE ? "up" : "-",
+             host_links, ble_gap_ext_adv_active(POD_INSTANCE) ? "on" : "off",
+             ble_gap_ext_adv_active(CGM_INSTANCE) ? "on" : "off", cgm_adv_air ? " (Air)" : "");
+}
+
 static void on_sync(void)
 {
+    static bool listening;
+    if (!listening) {
+        listening = ble_gap_event_listener_register(&gap_listener, gap_listen, NULL) == 0;
+    }
     /* The bond store split (split_read). Here, not at init: the host's
      * privacy setup runs ble_store_config_init again as it starts, which puts
      * the plain store back. */

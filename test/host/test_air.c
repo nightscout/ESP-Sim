@@ -474,6 +474,11 @@ static void test_guard(void)
     CHECK(strstr(A.guard_last, "EE 01") != NULL);
     char js[1400];
     CHECK(air_status_json(&A, js, sizeof js) > 0 && strstr(js, "\"guardCount\":6") != NULL);
+    /* The address it advertises from, as a phone shows it (most significant first). */
+    char want[40];
+    snprintf(want, sizeof want, "\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"", A.st.addr[5], A.st.addr[4],
+             A.st.addr[3], A.st.addr[2], A.st.addr[1], A.st.addr[0]);
+    CHECK(strstr(js, want) != NULL);
 }
 
 static void test_sensor_info(void)

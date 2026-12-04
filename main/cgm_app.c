@@ -120,6 +120,9 @@ static void tick_task(void *arg)
         if (i % 10 == 0) {
             LOCKED(cgm_tick(&cgm); air_tick(&air));
         }
+        if (i % 600 == 300) {
+            ble_diag_line(); /* once a minute */
+        }
         LOCKED(air_service(&air)); /* the Air's queued notifications, a few at a time */
         vTaskDelay(pdMS_TO_TICKS(100));
     }

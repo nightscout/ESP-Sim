@@ -1099,8 +1099,11 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
 {
     const air_state_t *st = &a->st;
     static const char *const checks[] = {"none", "passed", "failed", "skipped", "legacy"};
-    char name[16], peer[24] = "";
+    char name[16], peer[24] = "", addr[24];
     air_name(st, name);
+    air_peer_t own = {1, {0}};
+    memcpy(own.val, st->addr, 6);
+    peer_text(&own, addr);
     if (st->bonded) {
         peer_text(&st->peer, peer);
     }
@@ -1112,7 +1115,7 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
     }
     guard_esc[g] = 0;
     int n = snprintf(out, cap,
-                     "{\"serial\":\"%s\",\"name\":\"%s\",\"pin\":\"%06u\",\"sw\":\"%u.%u\",\"bonded\":%s,"
+                     "{\"serial\":\"%s\",\"name\":\"%s\",\"addr\":\"%s\",\"pin\":\"%06u\",\"sw\":\"%u.%u\",\"bonded\":%s,"
                      "\"bondPeer\":\"%s\",\"changesUsed\":%u,\"deviceChanges\":%u,\"previous\":%u,"
                      "\"refusePrevious\":%s,\"sameRepairCounts\":%s,\"maxConns\":%u,\"conns\":%d,"
                      "\"keySet\":%s,\"keyCheck\":\"%s\",\"lastBond\":\"%s\",\"lastBondT\":%lld,"
@@ -1120,7 +1123,7 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
                      "\"acceptStart\":%s,\"acceptTime\":%s,\"pushHeld\":%s,\"handshakeResult\":%u,"
                      "\"gap\":%s,\"crcError\":%s,\"ended\":%s,\"guardCount\":%u,\"guardLast\":\"%s\","
                      "\"replay\":%s,\"replayAvailable\":%s,\"replayRecords\":%u}",
-                     st->serial, name, (unsigned)st->pin, st->sw / 10, st->sw % 10, st->bonded ? "true" : "false",
+                     st->serial, name, addr, (unsigned)st->pin, st->sw / 10, st->sw % 10, st->bonded ? "true" : "false",
                      peer, st->changes_used, st->device_changes, st->n_prev, st->refuse_previous ? "true" : "false",
                      st->same_repair_counts ? "true" : "false", st->max_conns ? st->max_conns : 1, n_used(a),
                      a->key_set ? "true" : "false", checks[a->key_check <= 4 ? a->key_check : 0],
