@@ -73,7 +73,9 @@ const dash_state_t *pod_state(void);
 
 /* medtrum_app.c: the simulated Medtrum Nano patch. */
 #define MEDTRUM_STATE_MAGIC 0x4d445452u /* "MDTR" */
-#define MEDTRUM_STATE_VERSION 1u
+/* 2: the delivery model gained the record log's open segment. A version-1
+ * save keeps its base identity (serial, model) and starts a fresh patch. */
+#define MEDTRUM_STATE_VERSION 2u
 
 /* What survives a reboot: the base identity and the delivery model. The
  * session (auth, token) does not. */
@@ -87,10 +89,32 @@ typedef struct {
     medtrum_delivery_t delivery;
 } medtrum_saved_t;
 
+/* The newest records of the patch's log, saved under their own key: the
+ * whole log (MEDTRUM_LOG_CAP) does not fit in NVS. After a reboot, an older
+ * record answers "no record", as if the ring had wrapped. */
+#define MEDTRUM_LOG_MAGIC 0x4d444c47u /* "MDLG" */
+#define MEDTRUM_LOG_SAVE 128
+typedef struct {
+    uint32_t magic;
+    uint16_t patch_id;
+    uint16_t first_seq; /* the sequence of recs[0] */
+    uint16_t count;
+    uint16_t pad;
+    medtrum_rec_t recs[MEDTRUM_LOG_SAVE]; /* oldest first */
+} medtrum_saved_log_t;
+
 void medtrum_app_start(void);
 bool medtrum_app_state_valid(const medtrum_saved_t *st);
+/* Writes any change not yet in flash now: before a restart. */
+void medtrum_app_flush(void);
 /* The control panel: GET /patch's JSON, and POST /patch's command. */
 size_t medtrum_app_status_json(char *out, size_t cap);
+/* GET /patch/log: the log's records (newest first, `max` of them, all older
+ * than `before` when it is not 0) and the app's recent reads, as JSON. Calls
+ * emit for each piece, outside the patch lock. Returns false if the base is
+ * not running. */
+bool medtrum_app_log_json(uint16_t before, int max, void (*emit)(void *ctx, const char *s, size_t n),
+                          void *ctx);
 const char *medtrum_app_command(const char *body);
 
 /* ypso_app.c: the simulated YpsoPump. */
@@ -116,8 +140,12 @@ bool store_load_cgm(cgm_state_t *st);
 /* Which pump the board is: 0 an Omnipod pod, 1 a YpsoPump, 2 a Medtrum base. */
 uint8_t store_load_pump(void);
 void store_save_pump(uint8_t pump);
-bool store_load_medtrum(medtrum_saved_t *st);
+/* Reads what is saved, however long; returns the bytes it held (0: nothing),
+ * so a save from an older layout can still give up its base identity. */
+size_t store_load_medtrum(medtrum_saved_t *st);
 void store_save_medtrum(void *ctx, const medtrum_saved_t *st);
+bool store_load_medtrum_log(medtrum_saved_log_t *l);
+void store_save_medtrum_log(const medtrum_saved_log_t *l);
 bool store_load_ypso(ypso_state_t *st);
 bool store_load_ypso_open(void);
 size_t store_load_ypso_peers(uint8_t *out, size_t cap);

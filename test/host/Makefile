@@ -26,15 +26,20 @@ test: dash_tests
 #   make -C test/host medtrum
 MED_CFLAGS := -O1 -g -fsanitize=address,undefined -std=c11 -D_DEFAULT_SOURCE $(WARN) -I$(MED)/include -I.
 
-medtrum: medtrum_tests draw_tests serial_tests
+medtrum: medtrum_tests medtrum_log_tests draw_tests serial_tests
 	./medtrum_tests
+	./medtrum_log_tests
 	./draw_tests
 	./serial_tests
 
 # The core byte vectors, the delivery draw and the serial/model helpers. The
 # serial test pins main/medtrum_serial.h, the same header the panel uses.
-medtrum_tests: test_medtrum.c $(wildcard $(MED)/src/*.c) $(wildcard $(MED)/include/*.h) test.h
+medtrum_tests: test_medtrum.c $(wildcard $(MED)/src/*.[ch]) $(wildcard $(MED)/include/*.h) test.h
 	$(CC) $(MED_CFLAGS) -o $@ test_medtrum.c $(wildcard $(MED)/src/*.c)
+
+# The record log: what the patch writes, when, and how GET_RECORD answers.
+medtrum_log_tests: test_medtrum_log.c $(wildcard $(MED)/src/*.[ch]) $(wildcard $(MED)/include/*.h) test.h
+	$(CC) $(MED_CFLAGS) -o $@ test_medtrum_log.c $(wildcard $(MED)/src/*.c)
 
 draw_tests: test_draw.c $(wildcard $(MED)/src/*.c) $(wildcard $(MED)/include/*.h) test.h
 	$(CC) $(MED_CFLAGS) -o $@ test_draw.c $(wildcard $(MED)/src/*.c)

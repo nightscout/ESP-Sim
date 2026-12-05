@@ -194,10 +194,27 @@ void store_save_ypso_peers(const uint8_t *p, size_t n)
 /* The Medtrum base's identity and delivery model, under its own key so it is
  * kept while the board is a pod or a YpsoPump. The magic/version are checked
  * in medtrum_app.c, which knows the layout. */
-bool store_load_medtrum(medtrum_saved_t *st)
+size_t store_load_medtrum(medtrum_saved_t *st)
 {
-    size_t len = sizeof *st;
-    return nvs_get_blob(nvs, "medtrum", st, &len) == ESP_OK && len == sizeof *st;
+    memset(st, 0, sizeof *st);
+    size_t len = 0;
+    if (nvs_get_blob(nvs, "medtrum", NULL, &len) != ESP_OK || len == 0) {
+        return 0;
+    }
+    if (len <= sizeof *st) {
+        return nvs_get_blob(nvs, "medtrum", st, &len) == ESP_OK ? len : 0;
+    }
+    /* Saved by a newer layout: keep what this one knows. */
+    uint8_t *all = malloc(len);
+    if (!all) {
+        return 0;
+    }
+    bool ok = nvs_get_blob(nvs, "medtrum", all, &len) == ESP_OK;
+    if (ok) {
+        memcpy(st, all, sizeof *st);
+    }
+    free(all);
+    return ok ? len : 0;
 }
 
 void store_save_medtrum(void *ctx, const medtrum_saved_t *st)
@@ -208,6 +225,28 @@ void store_save_medtrum(void *ctx, const medtrum_saved_t *st)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "could not save the Medtrum state: %s", esp_err_to_name(err));
+    }
+}
+
+bool store_load_medtrum_log(medtrum_saved_log_t *l)
+{
+    size_t len = sizeof *l;
+    return nvs_get_blob(nvs, "medtrumLog", l, &len) == ESP_OK && len == sizeof *l && l->magic == MEDTRUM_LOG_MAGIC &&
+           l->count <= MEDTRUM_LOG_SAVE;
+}
+
+void store_save_medtrum_log(const medtrum_saved_log_t *l)
+{
+    esp_err_t err = nvs_set_blob(nvs, "medtrumLog", l, sizeof *l);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    if (err != ESP_OK) {
+        /* The log's tail is the first thing to give up when NVS is full: the
+         * patch state and the other devices' saves matter more. */
+        ESP_LOGE(TAG, "could not save the Medtrum record log: %s; dropping the saved tail", esp_err_to_name(err));
+        nvs_erase_key(nvs, "medtrumLog");
+        nvs_commit(nvs);
     }
 }
 

@@ -283,6 +283,28 @@
     <div class="muted" style="margin-top:8px">Clears the activation and delivery: the next phone activates a fresh patch on the same base. Deactivating the patch from the app does the same.</div>
   </section>
 
+  <section class="card" aria-labelledby="mh-hist">
+    <h2 id="mh-hist">Patch history</h2>
+    <details id="mhist">
+      <summary>Show the records the patch wrote and the reads the app made</summary>
+      <div class="muted" style="margin:8px 0" id="mhistSummary">—</div>
+      <h3 style="font-size:15px;margin:14px 0 6px">Records written</h3>
+      <div class="muted" style="margin-bottom:6px">Newest first, in the order the patch wrote them. A basal segment is written when it <em>ends</em>, so it can come after records dated later than its start. Amounts are units, rates units per hour.</div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>#</th><th>Record</th><th>When</th><th>Details</th></tr></thead>
+        <tbody id="mhistRecords"></tbody>
+      </table></div>
+      <div class="actions"><button id="mhistOlder" hidden>Show older records</button></div>
+      <h3 style="font-size:15px;margin:14px 0 6px">Reads by the app</h3>
+      <div class="muted" style="margin-bottom:6px">The most recent history reads, newest first. <strong>Unverified</strong> marks an answer that hasn't been confirmed on a real patch: what a real patch answers for a record it doesn't hold is not known.</div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>When</th><th>Asked for</th><th>Answer</th></tr></thead>
+        <tbody id="mhistReads"></tbody>
+      </table></div>
+    </details>
+    <div class="muted" style="margin-top:8px">The simulator's own log: compare it with the app's patch history to see whether the app reads what the patch wrote. Only the newest 128 records survive a restart of the board; reads are not kept.</div>
+  </section>
+
   <div class="muted" id="mmsg" role="status" aria-live="polite"></div>
 
   </div>
@@ -635,7 +657,7 @@ function show(s){
   $('eapSeq').textContent = s.eapAkaSeq; $('progSeq').textContent = s.lastProgSeqNum;
 }
 
-async function refresh(){ try { show(await (await fetch('/status')).json()); } catch(e){} }
+async function refresh(){ if(document.getElementById('podPanel').hidden) return; try { show(await (await fetch('/status')).json()); } catch(e){} }
 refresh(); setInterval(refresh, 1000);
 
 
@@ -714,6 +736,70 @@ function show(p){
 
 async function refresh(){ if(document.getElementById('medtrumPanel').hidden) return; try { show(await (await fetch('/patch')).json()); } catch(e){} }
 refresh(); setInterval(refresh, 1000);
+
+/* ---- Patch history (GET /patch/log) ---- */
+const EPOCH = 1388534400;          /* Medtrum seconds start at 2014-01-01 UTC */
+const SANE_FLOOR = 189302400;      /* 2020-01-01: below it the clock was never set */
+const REC_NAMES = {1:'Bolus',2:'Basal segment',3:'Alarm',5:'Time sync',8:'Type 8',9:'Daily total'};
+const BASAL_KINDS = {1:'scheduled',6:'temp basal (absolute)',7:'temp basal (percent)'};
+const END_REASONS = {0:'ran to its end or replaced',1:'low glucose suspend',2:'predicted low suspend',3:'auto suspend',
+  4:'hourly maximum',5:'daily maximum',6:'suspended',8:'occlusion',9:'expired',10:'reservoir empty',11:'patch fault',
+  12:'patch fault 2',13:'base fault',15:'battery empty',16:'stopped',17:'paused'};
+const BOLUS_CAUSES = {0:'ran to its end',32:'stopped short'};
+const esc = t=>String(t).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function when(t){
+  if(t < SANE_FLOOR) return 'unset clock ('+t+' s)';
+  const d = new Date((t + EPOCH) * 1000);
+  return d.toISOString().replace('T',' ').slice(0,19)+' UTC<br><span class="muted">'+esc(d.toLocaleString())+' local</span>';
+}
+const u = v=>v.toFixed(2);
+function recordRow(r){
+  let name = REC_NAMES[r.type] || ('Type '+r.type), at = '', det = '';
+  if(r.type === 2){
+    name += ' — '+(BASAL_KINDS[r.basalType] || ('basal type '+r.basalType));
+    at = when(r.start)+'<br>to '+when(r.end);
+    det = u(r.rate)+' U/h, '+u(r.delivered)+' U delivered; ended: '+(END_REASONS[r.reason] || 'reason')+' ('+r.reason+')';
+  } else if(r.type === 1){
+    at = when(r.start);
+    det = (r.bolusType === 1 ? 'normal' : 'type '+r.bolusType)+', requested '+u(r.requested)+' U, delivered '+u(r.delivered)+' U; '+(BOLUS_CAUSES[r.cause] || 'cause')+' ('+r.cause+')';
+  } else if(r.type === 3){
+    at = when(r.at); det = 'code '+r.code+(r.code === 4 ? ' (suspended)' : '');
+  } else if(r.type === 8){
+    name += r.code === 1 ? ' (resumed)' : ''; at = when(r.at); det = 'code '+r.code;
+  } else if(r.type === 5){
+    at = when(r.after); det = 'clock before: '+(r.before < SANE_FLOOR ? 'unset ('+r.before+' s)' : when(r.before))+(r.before >= SANE_FLOOR ? ' (moved '+(r.after-r.before)+' s)' : '');
+  }
+  return '<tr><td>'+r.seq+'</td><td>'+esc(name)+'</td><td>'+at+'</td><td>'+det+'</td></tr>';
+}
+function readRow(rd, lg){
+  const asked = '#'+rd.index+' of patch '+esc(rd.patchId);
+  const ans = rd.code === 0 ? (REC_NAMES[rd.type] || ('type '+rd.type))+' (#'+rd.index+')'
+    : 'no record (code '+rd.code+')'+(rd.unverified ? ' <span class="chip warn">unverified</span>' : '');
+  return '<tr><td>'+when(rd.at)+'</td><td>'+asked+'</td><td>'+ans+'</td></tr>';
+}
+let histOldest = 0;
+function showHistory(lg, append){
+  $('histSummary').textContent = lg.newest
+    ? 'Patch '+lg.patchId+': the log holds #'+lg.oldest+' to #'+lg.newest+'. The app has read '+lg.readsTotal+' record'+(lg.readsTotal === 1 ? '' : 's')+' since the board started or the patch was replaced.'
+    : 'The log is empty: no patch, or nothing written yet. Records start at the first clock set of a patch.';
+  const rows = lg.records.map(recordRow).join('');
+  if(append) $('histRecords').insertAdjacentHTML('beforeend', rows); else $('histRecords').innerHTML = rows;
+  if(lg.records.length) histOldest = lg.records[lg.records.length-1].seq;
+  else if(!append) histOldest = 0;
+  $('histOlder').hidden = !(histOldest > lg.oldest);
+  $('histReads').innerHTML = lg.reads.map(rd=>readRow(rd, lg)).join('') || '<tr><td colspan="3" class="muted">No reads yet.</td></tr>';
+}
+let histMore = false; /* older pages shown: stop replacing the list on each poll */
+async function refreshHistory(){
+  if(document.getElementById('medtrumPanel').hidden || !$('hist').open || histMore) return;
+  try { showHistory(await (await fetch('/patch/log?max=100')).json(), false); } catch(e){}
+}
+$('hist').addEventListener('toggle', ()=>{ histMore = false; refreshHistory(); });
+$('histOlder').onclick = async ()=>{
+  try { histMore = true; showHistory(await (await fetch('/patch/log?max=100&before='+histOldest)).json(), true); }
+  catch(e){ say('Failed — '+e.message); }
+};
+setInterval(refreshHistory, 3000);
 
 
 })();

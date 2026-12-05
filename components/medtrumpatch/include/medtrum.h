@@ -62,7 +62,7 @@ typedef enum {
     MEDTRUM_CMD_READ_BOLUS_STATE = 34, /* declared, unused by the client */
     MEDTRUM_CMD_SET_PATCH = 35,
     MEDTRUM_CMD_SET_BOLUS_MOTOR = 36,  /* declared, unused by the client */
-    MEDTRUM_CMD_GET_RECORD = 99,       /* history: the TDD answer the simulator gives */
+    MEDTRUM_CMD_GET_RECORD = 99,       /* history: one record of the patch's log */
     MEDTRUM_CMD_CLEAR_ALARM = 115,
 } medtrum_cmd_t;
 
@@ -73,6 +73,11 @@ enum {
     MEDTRUM_RESPONSE_SKIP = 0x4000,
     MEDTRUM_RESPONSE_BAD_TOKEN = 7,
     MEDTRUM_RESPONSE_BAD_STATE = 8,
+    /* GetRecord for a record the log does not hold (0, past the newest, wrapped
+     * away, or another patch's id). VERIFY: what a real patch answers is not
+     * known, so this code is invented to mean nothing in either reference: not
+     * 7 (refused) or 8 (wrong state). Rockit reads it as an unknown outcome. */
+    MEDTRUM_RESPONSE_NO_RECORD = 0x00FE,
 };
 
 /* ---- what the platform provides ---------------------------------------- */
@@ -351,9 +356,120 @@ typedef struct {
     uint8_t alarm_setting;
     uint8_t expiry_timer;
     uint16_t alarm_flags;
+    /* The basal segment the record log writes when it ends (segments are
+     * written at their end, not their start). Its own delivered count, because
+     * status.basal_delivery restarts partway through a segment. */
+    bool seg_open;
+    uint8_t seg_type;         /* MEDTRUM_BASAL_STANDARD or _ABSOLUTE_TEMP */
+    uint16_t seg_rate;        /* pulses of 0.05 U/h */
+    uint32_t seg_start;       /* Medtrum seconds */
+    uint32_t seg_delivered;   /* pulses charged to the reservoir in this segment */
     uint8_t basal_profile[MEDTRUM_BASAL_PROFILE_MAX];
     size_t basal_profile_len;
 } medtrum_delivery_t;
+
+/* ---- the record log (GET_RECORD) --------------------------------------- */
+
+/* Record types (AAPS GetRecordPacket; Rockit's pump-medtrum record.rs). */
+enum {
+    MEDTRUM_REC_BOLUS = 1,
+    MEDTRUM_REC_BASAL = 2,
+    MEDTRUM_REC_ALARM = 3,
+    MEDTRUM_REC_TIME_SYNC = 5,
+    MEDTRUM_REC_AUTO3 = 8,
+    MEDTRUM_REC_TDD = 9, /* not written: when a real patch writes one is unknown */
+};
+
+/* Why a basal segment ended (AAPS BasalEndReason ordinals). 1-20 mean the
+ * pump stopped or suspended delivery. VERIFY the stop and fault ones. */
+enum {
+    MEDTRUM_END_SUCCESS = 0, /* ran to its end, or a temp basal set or cancelled */
+    MEDTRUM_END_LOW_GLUCOSE = 1,
+    MEDTRUM_END_PREDICT_LOW = 2,
+    MEDTRUM_END_AUTO = 3,
+    MEDTRUM_END_HOURLY_MAX = 4,
+    MEDTRUM_END_DAILY_MAX = 5,
+    MEDTRUM_END_SUSPEND_MANUAL = 6, /* a requested suspend (bench) */
+    MEDTRUM_END_OCCLUSION = 8,
+    MEDTRUM_END_EXPIRED = 9,
+    MEDTRUM_END_EMPTY = 10,
+    MEDTRUM_END_PATCH_FAULT = 11,
+    MEDTRUM_END_PATCH_FAULT2 = 12,
+    MEDTRUM_END_BASE_FAULT = 13,
+    MEDTRUM_END_BATTERY_OUT = 15,
+    MEDTRUM_END_STOP = 16,
+    MEDTRUM_END_PAUSE = 17,
+};
+
+#define MEDTRUM_ALARM_CODE_SUSPENDED 4 /* the alarm record after a requested suspend (bench) */
+#define MEDTRUM_AUTO3_CODE_RESUMED 1   /* the type-8 record at a resume (bench) */
+#define MEDTRUM_BOLUS_CAUSE_DONE 0     /* ran to its end (bench) */
+/* Ended by a stop (bench). Also used for a cancel, a replacement and an empty
+ * reservoir: VERIFY, only the stop is confirmed on a real patch. */
+#define MEDTRUM_BOLUS_CAUSE_STOPPED 32
+/* 2020-01-01 as a pump time. A clock below it was never set (Rockit's
+ * SANE_FLOOR): the power-up clock a first time sync starts from. */
+#define MEDTRUM_TIME_SANE_FLOOR 189302400u
+
+/* The log's size. Full: a whole patch's life (an AID setting a temp basal
+ * every 5 minutes writes about 300 records a day, and a patch lasts 3 days),
+ * 16 KB, in storage the platform attaches (medtrum_log_attach; PSRAM on the
+ * board). Small: what the patch holds itself when nothing is attached, about
+ * 1 KB, some 5 hours of 5-minute temp basals; enough for an app that reads as
+ * it goes. When the log is full the oldest record goes; reading it then
+ * answers MEDTRUM_RESPONSE_NO_RECORD. A real patch's capacity is not known. */
+#define MEDTRUM_LOG_CAP 1024
+#define MEDTRUM_LOG_SMALL 64
+/* The most recent GET_RECORD requests, for the control panel. */
+#define MEDTRUM_READS_CAP 64
+
+/* One record, compact; medtrum_log_encode lays it out as the patch sends it.
+ *   basal: a = basal type, b = end reason, t0 = start, t1 = end,
+ *          v0 = rate (0.05 U/h), v1 = delivered (0.05 U)
+ *   bolus: a = bolus type, b = cause, t0 = start, v0 = requested, v1 = delivered
+ *   alarm: t0 = patch age (s), t1 = when, v0 = code
+ *   time sync: t0 = the clock before, t1 = the clock after
+ *   auto3: t1 = when, v0 = code */
+typedef struct {
+    uint8_t type;
+    uint8_t a;
+    uint8_t b;
+    uint8_t pad;
+    uint32_t t0;
+    uint32_t t1;
+    uint16_t v0;
+    uint16_t v1;
+} medtrum_rec_t;
+
+/* The patch's log: a ring of its newest records, in `ext` (cap records) when
+ * the platform attached storage, otherwise in `small`. Sequences start at 1
+ * for every patch; the ring's slot `head` holds first_seq. */
+typedef struct {
+    uint16_t patch_id; /* the patch these records belong to */
+    uint16_t first_seq;
+    uint16_t count;
+    uint16_t head;
+    medtrum_rec_t *ext; /* attached storage, or NULL */
+    uint16_t ext_cap;
+    medtrum_rec_t small[MEDTRUM_LOG_SMALL];
+} medtrum_log_t;
+
+/* One GET_RECORD the app sent, and what it was answered. */
+typedef struct {
+    uint32_t patch_time;    /* when, Medtrum seconds */
+    uint16_t index;         /* the sequence asked for */
+    uint16_t patch_id;      /* the patch id asked for */
+    uint16_t response_code; /* MEDTRUM_RESPONSE_OK or _NO_RECORD */
+    uint8_t type;           /* the record type answered, or 0 */
+    uint8_t pad;
+} medtrum_read_t;
+
+typedef struct {
+    uint16_t count; /* how many are held (at most MEDTRUM_READS_CAP) */
+    uint16_t next;  /* where the next one goes */
+    uint32_t total; /* every read since the patch was set up */
+    medtrum_read_t entries[MEDTRUM_READS_CAP];
+} medtrum_reads_t;
 
 /* ---- the patch and its connect session --------------------------------- */
 
@@ -370,6 +486,9 @@ typedef struct {
     uint8_t sync_tail;
     medtrum_status_t status;
     medtrum_delivery_t delivery;
+    /* Not in `delivery`: too large to save whole (the platform saves a tail). */
+    medtrum_log_t log;
+    medtrum_reads_t reads; /* in memory only */
 } medtrum_patch_t;
 
 void medtrum_patch_init(medtrum_patch_t *p, const uint8_t sn[4]);
@@ -403,6 +522,32 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
  * first tick after it resumes starts a fresh basal segment rather than charging
  * the whole halt. */
 void medtrum_patch_tick(medtrum_patch_t *p, int64_t now_ms);
+
+/* The record log. Appends a record for the current patch: a new patch id
+ * starts the log again at 1, and nothing is written while there is no patch
+ * (id 0). Raises status.storage_sequence to the new record. */
+void medtrum_log_append(medtrum_patch_t *p, const medtrum_rec_t *r);
+/* Gives the log `cap` records of storage instead of its small built-in ring,
+ * and empties it. medtrum_patch_init forgets it: attach again after one. */
+void medtrum_log_attach(medtrum_patch_t *p, medtrum_rec_t *storage, uint16_t cap);
+/* How many records the log can hold. */
+uint16_t medtrum_log_capacity(const medtrum_patch_t *p);
+/* The newest sequence the log holds for the current patch, or 0. */
+uint16_t medtrum_log_newest(const medtrum_patch_t *p);
+/* The oldest sequence still held, or 0 when the log is empty. */
+uint16_t medtrum_log_oldest(const medtrum_patch_t *p);
+/* The record with this sequence, or NULL if the log does not hold it. */
+const medtrum_rec_t *medtrum_log_get(const medtrum_patch_t *p, uint16_t seq);
+/* A GET_RECORD answer's payload: header (12) + data + the 5 trailing bytes a
+ * real patch adds (zeros). Returns the length, or 0 if cap is too small. */
+#define MEDTRUM_RECORD_MAX (12 + 28 + 5)
+size_t medtrum_log_encode(const medtrum_patch_t *p, uint16_t seq, const medtrum_rec_t *r, uint8_t *out,
+                          size_t cap);
+/* Puts back a saved tail: n records, oldest first, the first with first_seq. */
+void medtrum_log_restore(medtrum_patch_t *p, uint16_t patch_id, uint16_t first_seq, const medtrum_rec_t *recs,
+                         uint16_t n);
+/* The i-th most recent read (0 the newest), or NULL. */
+const medtrum_read_t *medtrum_reads_get(const medtrum_patch_t *p, uint16_t i);
 
 /* Direct setters, for the control panel and for tests. */
 void medtrum_patch_set_reservoir(medtrum_patch_t *p, uint16_t pulses);

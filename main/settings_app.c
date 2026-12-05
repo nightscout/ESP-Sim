@@ -15,13 +15,14 @@
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_heap_caps.h"
 #include "pages.h"
 #include "settings_app.h"
 
 static const char *TAG = "settings";
 
-extern const char settings_html_start[] asm("_binary_settings_html_start");
-extern const char settings_html_end[] asm("_binary_settings_html_end");
+extern const uint8_t settings_html_start[] asm("_binary_settings_html_gz_start");
+extern const uint8_t settings_html_end[] asm("_binary_settings_html_gz_end");
 
 /* JSON-escape into out, leaving room for the closing quote and terminator. */
 static void json_escape(char *out, size_t cap, const char *in)
@@ -99,8 +100,7 @@ static const char *pump_name(uint8_t pump)
 
 static esp_err_t get_settings(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, settings_html_start, (ssize_t)(settings_html_end - settings_html_start));
+    return pages_send_gz(req, settings_html_start, settings_html_end);
 }
 
 static esp_err_t get_settings_status(httpd_req_t *req)
@@ -135,18 +135,29 @@ static esp_err_t get_settings_status(httpd_req_t *req)
     json_escape(target_e, sizeof target_e, CONFIG_IDF_TARGET);
     json_escape(pump_e, sizeof pump_e, pump_name(store_load_pump()));
 
+    /* Memory: internal RAM is what Wi-Fi, Bluetooth and the web server draw
+     * on; when it runs low, pages stall. PSRAM is 0 on a board without it. */
+    size_t heap_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t heap_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t heap_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+
     char json[1536];
     int n = snprintf(json, sizeof json,
                      "{\"wifi\":{\"ssid\":\"%s\",\"joined\":%s},"
                      "\"ap\":{\"active\":%s,\"ssid\":\"%s\",\"password\":\"%s\"},"
                      "\"ip\":\"%s\",\"clock\":\"%s\",\"tz\":\"%s\","
                      "\"firmware\":{\"built\":\"%s\",\"idf\":\"%s\",\"target\":\"%s\",\"size\":%lu},"
-                     "\"pump\":%u,\"pumpName\":\"%s\"}",
+                     "\"pump\":%u,\"pumpName\":\"%s\","
+                     "\"memory\":{\"free\":%u,\"minFree\":%u,\"largestBlock\":%u,"
+                     "\"psramFree\":%u,\"psramTotal\":%u}}",
                      wifi_ssid_e, panel_sta_joined() ? "true" : "false",
                      ap ? "true" : "false", ap_ssid_e, ap_pass_e,
                      ip, clock, tz_e,
                      built_e, idf_e, target_e, (unsigned long)app_image_size(),
-                     (unsigned)store_load_pump(), pump_e);
+                     (unsigned)store_load_pump(), pump_e, (unsigned)heap_free, (unsigned)heap_min,
+                     (unsigned)heap_block, (unsigned)psram_free, (unsigned)psram_total);
     if (n < 0 || (size_t)n >= sizeof json) {
         return httpd_resp_send_500(req);
     }

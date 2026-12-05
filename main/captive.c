@@ -17,8 +17,8 @@
 
 static const char *TAG = "captive";
 
-extern const char setup_html_start[] asm("_binary_setup_html_start");
-extern const char setup_html_end[] asm("_binary_setup_html_end");
+extern const uint8_t setup_html_start[] asm("_binary_setup_html_gz_start");
+extern const uint8_t setup_html_end[] asm("_binary_setup_html_gz_end");
 
 #define SETUP_COOKIE "setup=done; Path=/; Max-Age=604800"
 
@@ -44,8 +44,7 @@ esp_err_t captive_redirect_setup(httpd_req_t *req)
 
 static esp_err_t send_setup_sheet(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, setup_html_start, (ssize_t)(setup_html_end - setup_html_start));
+    return pages_send_gz(req, setup_html_start, setup_html_end);
 }
 
 void captive_set_dismissed(httpd_req_t *req)

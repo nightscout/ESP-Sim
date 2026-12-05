@@ -7,11 +7,14 @@
  * SetTempBasalPacket, SetBolusPacket, SuspendPumpPacket, ClearAlertPacket,
  * GetTimePacket, SetTimePacket, SetTimeZonePacket).
  *
+ * Each command that ends a dose writes its record to the patch's log (log.c),
+ * and GET_RECORD answers from that log.
+ *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include <string.h>
 
-#include "medtrum.h"
+#include "patch_internal.h"
 
 #define BASAL_RESPONSE_LEN 11
 #define ACTIVATE_RESPONSE_LEN 19
@@ -21,34 +24,11 @@
  * for PRIMED (Rockit's PRIME_WAIT_MS). */
 #define PRIME_UNITS_PER_SECOND 2u
 
-static uint16_t rd_u16(const uint8_t *p)
-{
-    return (uint16_t)(p[0] | (p[1] << 8));
-}
-
-static uint32_t rd_u32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static void wr_u16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-}
-
-static void wr_u32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16);
-    p[3] = (uint8_t)(v >> 24);
-}
-
-static uint16_t patch_id16(const medtrum_patch_t *p)
-{
-    return (uint16_t)(p->delivery.patch_id[0] | (p->delivery.patch_id[1] << 8));
-}
+#define rd_u16 medtrum_rd_u16
+#define rd_u32 medtrum_rd_u32
+#define wr_u16 medtrum_wr_u16
+#define wr_u32 medtrum_wr_u32
+#define patch_id16 medtrum_patch_id16
 
 /* The scheduled basal rate for a minute of the day. The profile is a count
  * then entries of (rate << 12) | startMinutes as a little-endian u24. */
@@ -139,7 +119,7 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         if (content == NULL || content_len < 5) {
             return -1;
         }
-        p->delivery.patch_time = rd_u32(content + 1);
+        medtrum_set_clock(p, rd_u32(content + 1));
         payload[0] = p->status.state;
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
 
@@ -149,7 +129,7 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         }
         uint16_t raw = rd_u16(content);
         p->delivery.timezone_minutes = raw > 32767 ? (int32_t)raw - 65536 : (int32_t)raw;
-        p->delivery.patch_time = rd_u32(content + 2);
+        medtrum_set_clock(p, rd_u32(content + 2));
         payload[0] = p->status.state;
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
     }
@@ -185,7 +165,9 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         p->delivery.patch_start = p->delivery.patch_time;
         p->delivery.scheduled_rate = basal_rate_at(p->delivery.basal_profile, plen,
                                                    minute_of_day(p->delivery.patch_time));
-        p->delivery.storage_sequence = (uint16_t)(p->delivery.storage_sequence + 1);
+        /* The newest record is whatever the log holds (the time sync of the
+         * first clock set, on a real patch): activation writes none itself. */
+        p->delivery.storage_sequence = medtrum_log_newest(p);
         p->status.state = MEDTRUM_STATE_ACTIVE;
         p->status.storage_sequence = p->delivery.storage_sequence;
         p->status.storage_patch_id = patch_id16(p);
@@ -194,11 +176,18 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         p->status.mask &= (uint16_t)~MEDTRUM_MASK_SETUP;
         p->status.mask |= MEDTRUM_MASK_STORAGE | MEDTRUM_MASK_START_TIME | MEDTRUM_MASK_AGE;
         set_basal_status(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate);
+        medtrum_seg_open(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate, p->delivery.patch_time);
         size_t n = activate_response(p, payload);
         return medtrum_encode_response(command, sequence, rc, payload, n, frags, max_frags);
     }
 
     case MEDTRUM_CMD_STOP_PATCH: {
+        /* The last records of this patch, before its id is cleared. */
+        if (p->delivery.bolus_active) {
+            p->delivery.bolus_active = false;
+            medtrum_log_bolus(p, MEDTRUM_BOLUS_CAUSE_STOPPED);
+        }
+        medtrum_seg_close(p, p->delivery.patch_time, MEDTRUM_END_STOP);
         wr_u16(payload, p->delivery.storage_sequence);
         wr_u16(payload + 2, patch_id16(p));
         p->status.state = MEDTRUM_STATE_STOPPED;
@@ -234,6 +223,12 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         p->delivery.basal_profile_len = plen;
         p->delivery.scheduled_rate = basal_rate_at(p->delivery.basal_profile, plen,
                                                    minute_of_day(p->delivery.patch_time));
+        /* A new schedule ends the scheduled segment that ran at the old rate.
+         * A running temp basal's segment goes on. */
+        if (p->delivery.seg_open && p->delivery.seg_type == MEDTRUM_BASAL_STANDARD) {
+            medtrum_seg_close(p, p->delivery.patch_time, MEDTRUM_END_SUCCESS);
+            medtrum_seg_open(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate, p->delivery.patch_time);
+        }
         set_basal_status(p, content[0], p->delivery.scheduled_rate);
         size_t n = basal_response(p, payload);
         return medtrum_encode_response(command, sequence, rc, payload, n, frags, max_frags);
@@ -244,15 +239,29 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         if (content == NULL || content_len < 5) {
             return -1;
         }
+        /* It ends the segment running now: the schedule it interrupts, or the
+         * temp basal it replaces. */
+        medtrum_seg_close(p, p->delivery.patch_time, MEDTRUM_END_SUCCESS);
         p->delivery.temp_rate = rd_u16(content + 1);
         p->delivery.temp_end = p->delivery.patch_time + (uint32_t)rd_u16(content + 3) * 60;
         set_basal_status(p, MEDTRUM_BASAL_ABSOLUTE_TEMP, p->delivery.temp_rate);
+        if (!medtrum_state_is_delivery_halted(p->status.state)) {
+            medtrum_seg_open(p, MEDTRUM_BASAL_ABSOLUTE_TEMP, p->delivery.temp_rate, p->delivery.patch_time);
+        }
         {
             size_t n = basal_response(p, payload);
             return medtrum_encode_response(command, sequence, rc, payload, n, frags, max_frags);
         }
 
     case MEDTRUM_CMD_CANCEL_TEMP_BASAL:
+        if (p->delivery.temp_end != 0) {
+            /* The temp basal's segment ends here; with none running there is
+             * nothing to write and the schedule's segment goes on. */
+            medtrum_seg_close(p, p->delivery.patch_time, MEDTRUM_END_SUCCESS);
+            if (!medtrum_state_is_delivery_halted(p->status.state)) {
+                medtrum_seg_open(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate, p->delivery.patch_time);
+            }
+        }
         p->delivery.temp_end = 0;
         p->delivery.temp_rate = 0;
         set_basal_status(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate);
@@ -266,6 +275,10 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         if (content == NULL || content_len < 4) {
             return -1;
         }
+        if (p->delivery.bolus_active) {
+            /* A bolus over a running one ends the first. */
+            medtrum_log_bolus(p, MEDTRUM_BOLUS_CAUSE_STOPPED);
+        }
         p->delivery.bolus_total = rd_u16(content + 1);
         p->delivery.bolus_start = p->delivery.patch_time;
         p->delivery.bolus_active = true;
@@ -277,12 +290,22 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
 
     case MEDTRUM_CMD_CANCEL_BOLUS:
+        if (p->delivery.bolus_active) {
+            medtrum_log_bolus(p, MEDTRUM_BOLUS_CAUSE_STOPPED);
+        }
         p->delivery.bolus_active = false;
         p->status.mask &= (uint16_t)~MEDTRUM_MASK_NORMAL_BOLUS;
         payload[0] = p->status.state;
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
 
     case MEDTRUM_CMD_SUSPEND_PUMP:
+        if (p->status.state != MEDTRUM_STATE_SUSPENDED) {
+            /* As on the bench: the running segment ends with end reason 6,
+             * then an alarm record (code 4) at the same time. Nothing covers
+             * the suspended stretch itself. */
+            medtrum_seg_close(p, p->delivery.patch_time, MEDTRUM_END_SUSPEND_MANUAL);
+            medtrum_log_alarm(p, MEDTRUM_ALARM_CODE_SUSPENDED);
+        }
         p->status.state = MEDTRUM_STATE_SUSPENDED;
         p->status.suspend_time = p->delivery.patch_time;
         p->status.mask |= MEDTRUM_MASK_SUSPEND;
@@ -290,9 +313,17 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
 
     case MEDTRUM_CMD_RESUME_PUMP:
+        if (medtrum_state_is_suspended(p->status.state)) {
+            medtrum_log_auto3(p, MEDTRUM_AUTO3_CODE_RESUMED); /* as on the bench */
+        }
         p->status.state = MEDTRUM_STATE_ACTIVE;
         p->status.mask &= (uint16_t)~MEDTRUM_MASK_SUSPEND;
         set_basal_status(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate);
+        if (!p->delivery.seg_open) {
+            /* What the draw delivers from here: a temp basal that outlasted
+             * the suspension goes on at its rate. */
+            medtrum_seg_open_current(p, p->delivery.patch_time);
+        }
         payload[0] = p->status.state;
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
 
@@ -306,6 +337,7 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
                 p->status.state = MEDTRUM_STATE_ACTIVE;
             }
         }
+        medtrum_seg_resume(p, p->delivery.patch_time);
         p->delivery.alarm_flags = 0;
         p->status.alarm_flags = 0;
         p->status.mask &= (uint16_t)~MEDTRUM_MASK_ALARM;
@@ -313,24 +345,23 @@ int medtrum_patch_command(medtrum_patch_t *p, uint8_t command, uint8_t sequence,
         return medtrum_encode_response(command, sequence, rc, payload, 1, frags, max_frags);
 
     case MEDTRUM_CMD_GET_RECORD: {
-        /* GetRecordPacket: index(2) patchId(2). The simulator keeps no record
-         * log; it answers each sequence the status advertises with a TDD
-         * record (type 9), which the client parses and the watch's history
-         * sweep accepts without inventing a dose. */
+        /* GetRecordPacket: index(2) patchId(2). Answered from the log; a
+         * read never writes a record. */
         if (content == NULL || content_len < 4) {
             return -1;
         }
         uint16_t index = rd_u16(content);
         uint16_t patch = rd_u16(content + 2);
-        uint8_t record[20] = {0};
-        record[0] = 0xAA; /* VALID_HEADER */
-        record[2] = 9;    /* TDD record */
-        memcpy(record + 4, p->sn, 4);
-        wr_u16(record + 8, patch);
-        wr_u16(record + 10, index);
-        wr_u32(record + 12, p->delivery.patch_time);
-        wr_u16(record + 16, (uint16_t)(int16_t)p->delivery.timezone_minutes);
-        return medtrum_encode_response(command, sequence, rc, record, sizeof record, frags, max_frags);
+        const medtrum_rec_t *r = patch == p->log.patch_id ? medtrum_log_get(p, index) : NULL;
+        if (r == NULL) {
+            medtrum_reads_push(p, index, patch, MEDTRUM_RESPONSE_NO_RECORD, 0);
+            return medtrum_encode_response(command, sequence, MEDTRUM_RESPONSE_NO_RECORD, NULL, 0, frags,
+                                           max_frags);
+        }
+        uint8_t record[MEDTRUM_RECORD_MAX];
+        size_t n = medtrum_log_encode(p, index, r, record, sizeof record);
+        medtrum_reads_push(p, index, patch, rc, r->type);
+        return medtrum_encode_response(command, sequence, rc, record, n, frags, max_frags);
     }
 
     default:
@@ -366,6 +397,7 @@ static void draw_basal_span(medtrum_patch_t *p, uint32_t from, uint32_t to, uint
             clamped = true;
         }
         p->status.reservoir = (uint16_t)(p->status.reservoir - increment);
+        p->delivery.seg_delivered += increment; /* what the segment's record reports */
         drawn += increment;
     }
     if (drawn > BASAL_DELIVERY_MAX) {
@@ -434,6 +466,7 @@ void medtrum_patch_tick(medtrum_patch_t *p, int64_t now_ms)
     /* A bolus runs at 1.5 U/min: 0.5 pulses a second, one pulse every two.
      * The reservoir is charged the INCREMENT since the last tick, never the
      * running total, so a repeated tick cannot deliver the same pulse twice. */
+    bool bolus_was_active = p->delivery.bolus_active;
     if (p->delivery.bolus_active) {
         uint32_t pulses = (p->delivery.patch_time - p->delivery.bolus_start) / 2;
         if (pulses >= p->delivery.bolus_total) {
@@ -457,6 +490,11 @@ void medtrum_patch_tick(medtrum_patch_t *p, int64_t now_ms)
             p->delivery.bolus_active = false;
         }
     }
+    if (bolus_was_active && !p->delivery.bolus_active) {
+        /* A bolus record when the bolus ends: written at its end, never its
+         * start (an app marks a running bolus from the status). */
+        medtrum_log_bolus(p, p->status.bolus_completed ? MEDTRUM_BOLUS_CAUSE_DONE : MEDTRUM_BOLUS_CAUSE_STOPPED);
+    }
 
     /* Basal draws too, in the same pump-time step: at the temp rate while a
      * temp basal runs, otherwise at the schedule. A halted patch (suspended or
@@ -471,6 +509,7 @@ void medtrum_patch_tick(medtrum_patch_t *p, int64_t now_ms)
     if (!halted && p->delivery.was_halted) {
         p->status.basal_delivery = 0;
         p->status.basal_start_time = p->delivery.patch_time - elapsed;
+        medtrum_seg_resume(p, p->delivery.patch_time - elapsed);
     }
     p->delivery.was_halted = halted;
     if (!halted) {
@@ -480,6 +519,10 @@ void medtrum_patch_tick(medtrum_patch_t *p, int64_t now_ms)
     /* A temp basal ends on its own. */
     if (p->delivery.temp_end != 0 && p->delivery.patch_time >= p->delivery.temp_end) {
         uint32_t ended = p->delivery.temp_end;
+        /* Its segment is written now, dated when it ended. (A halted patch
+         * already ended it at the halt.) */
+        bool was_open = p->delivery.seg_open;
+        medtrum_seg_close(p, ended, MEDTRUM_END_SUCCESS);
         p->delivery.temp_end = 0;
         p->delivery.temp_rate = 0;
         set_basal_status(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate);
@@ -487,6 +530,9 @@ void medtrum_patch_tick(medtrum_patch_t *p, int64_t now_ms)
          * new segment is anchored there and the seconds since are drawn at the
          * scheduled rate. */
         p->status.basal_start_time = ended;
+        if (was_open) {
+            medtrum_seg_open(p, MEDTRUM_BASAL_STANDARD, p->delivery.scheduled_rate, ended);
+        }
         if (!halted) {
             draw_basal_span(p, ended, p->delivery.patch_time, p->delivery.scheduled_rate);
         }
@@ -528,5 +574,7 @@ void medtrum_patch_set_alarm(medtrum_patch_t *p, uint16_t flags)
 
 void medtrum_patch_set_fault(medtrum_patch_t *p, uint8_t state)
 {
+    medtrum_seg_halt(p, state);
     p->status.state = state;
+    medtrum_seg_resume(p, p->delivery.patch_time);
 }
