@@ -53,6 +53,29 @@ int main(void)
         CHECK(!adv_watch_due(&q, false, false, t + i));
     }
 
+    /* Bench, 2026-12-06: a pairing on the pump's link changed the
+     * controller's address list, and NimBLE stopped every set (reason 29,
+     * preempted). No link is coming: start again at once, not after the
+     * grace; and if that start failed, the next check starts it. */
+    adv_watch_t p = {0};
+    CHECK(!adv_watch_due(&p, true, true, t));
+    CHECK(adv_watch_ended(&p, 29));
+    CHECK(adv_watch_due(&p, true, false, t + 1)); /* the same second: no grace */
+    CHECK(adv_watch_due(&p, true, false, t + 1)); /* still off: again */
+    CHECK(!adv_watch_due(&p, true, true, t + 2)); /* on air: done */
+    CHECK(!adv_watch_due(&p, true, false, t + 3)); /* off again later: the grace is back */
+    CHECK(!adv_watch_due(&p, true, false, t + 5));
+    CHECK(adv_watch_due(&p, true, false, t + 6));
+    /* A central's connection (reason 0): its connect event follows, so wait. */
+    adv_watch_t c = {0};
+    CHECK(!adv_watch_ended(&c, 0));
+    CHECK(!adv_watch_due(&c, true, false, t));
+    CHECK(!adv_watch_due(&c, false, false, t + 1)); /* it came up: no room, not wanted */
+    /* Preempted but not wanted (signal loss): never started. */
+    adv_watch_t n = {0};
+    CHECK(adv_watch_ended(&n, 29));
+    CHECK(!adv_watch_due(&n, false, false, t));
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

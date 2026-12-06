@@ -529,6 +529,8 @@ static void adv_stop(uint8_t instance, const char *why)
     }
 }
 
+static adv_watch_t pump_watch, cgm_watch; /* adv_watch.c: ble_adv_watch, the sets' end events */
+
 /* (Re)starts an advertising set with these fields, from addr (NULL: public). */
 static void adv_start(uint8_t instance, const struct ble_hs_adv_fields *fields, const struct ble_hs_adv_fields *rsp,
                       const uint8_t *addr, ble_gap_event_fn *cb)
@@ -922,6 +924,7 @@ static int pod_gap_event(struct ble_gap_event *event, void *arg)
         pod_advertise_now();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
+        adv_watch_ended(&pump_watch, event->adv_complete.reason); /* a failed start is retried at once */
         if (pod_conn == BLE_HS_CONN_HANDLE_NONE) {
             pod_advertise_now();
         }
@@ -1114,9 +1117,17 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
     }
     case BLE_GAP_EVENT_ADV_COMPLETE:
         /* Reason 0: a central connected (its connect event comes after the
-         * remote-features read, if the link comes up at all). */
+         * remote-features read, if the link comes up at all). Anything else
+         * (29: a pairing changed the controller's address list, which stops
+         * every set; reported once that is over): no link is coming, so on
+         * again at once (the watch retries if this start fails). */
         ESP_LOGI(TAG, "CGM advertising ended (reason %d, link %u)", event->adv_complete.reason,
                  event->adv_complete.conn_handle);
+        if (adv_watch_ended(&cgm_watch, event->adv_complete.reason)) {
+            ESP_LOGI(TAG, "advertising: set 1 (%s) on again after reason %d", set_name(CGM_INSTANCE),
+                     event->adv_complete.reason);
+            cgm_advertise_now();
+        }
         break;
     case BLE_GAP_EVENT_DISCONNECT: {
         int slot = cgm_slot(event->disconnect.conn.conn_handle);
@@ -1178,6 +1189,7 @@ static int medtrum_gap_event(struct ble_gap_event *event, void *arg)
         medtrum_advertise_now();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
+        adv_watch_ended(&pump_watch, event->adv_complete.reason);
         if (medtrum_conn == BLE_HS_CONN_HANDLE_NONE) {
             medtrum_advertise_now();
         }
@@ -1271,8 +1283,6 @@ static int gap_listen(struct ble_gap_event *e, void *arg)
  * linked to the pump cannot link to the CGM at the same moment, nor the
  * other way round: its CONNECT_IND is dropped and its connect times out
  * (0x3E). Two different centrals (a phone and a watch) are not affected. */
-static adv_watch_t pump_watch, cgm_watch;
-
 void ble_adv_watch(int64_t now)
 {
     if (!synced) {
