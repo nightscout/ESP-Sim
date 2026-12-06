@@ -924,8 +924,11 @@ static int pod_gap_event(struct ble_gap_event *event, void *arg)
         pod_advertise_now();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
-        adv_watch_ended(&pump_watch, event->adv_complete.reason); /* a failed start is retried at once */
-        if (pod_conn == BLE_HS_CONN_HANDLE_NONE) {
+        /* Reason 0: a central is connecting, and its connect event comes
+         * after the remote-features read. Starting the set again now would
+         * advertise beside a link still being set up; the watch starts it if
+         * that link never comes up, and the disconnect does after it. */
+        if (adv_watch_ended(&pump_watch, event->adv_complete.reason) && pod_conn == BLE_HS_CONN_HANDLE_NONE) {
             pod_advertise_now();
         }
         break;
@@ -1189,9 +1192,8 @@ static int medtrum_gap_event(struct ble_gap_event *event, void *arg)
         medtrum_advertise_now();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
-        adv_watch_ended(&pump_watch, event->adv_complete.reason);
-        if (medtrum_conn == BLE_HS_CONN_HANDLE_NONE) {
-            medtrum_advertise_now();
+        if (adv_watch_ended(&pump_watch, event->adv_complete.reason) && medtrum_conn == BLE_HS_CONN_HANDLE_NONE) {
+            medtrum_advertise_now(); /* not for reason 0: see the pod's */
         }
         break;
     case BLE_GAP_EVENT_MTU:

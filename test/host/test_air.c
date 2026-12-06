@@ -102,6 +102,7 @@ static void fresh(void)
     air_state_t st;
     air_state_fresh(&st, SERIAL, 123456, af.now);
     air_init(&A, &st, &aio, true);
+    A.hang_up = false; /* the default is on: test_hang_up tests it; here links are held */
     disc_target = &A;
 }
 
@@ -651,64 +652,68 @@ static void test_ended_and_reset(void)
 }
 
 /* The board is one radio: its controller takes one link per phone, so the
- * sim hangs up soon after the records, leaving the phone free for the pump. */
+ * sim hangs up ~300 ms (3 air_service calls) after the records, leaving the
+ * phone free for the pump (bench 2026-12-06: a released Air link stayed up
+ * until the sim hung up, and the pump connect in that gap was dropped). */
+static void svc(int n)
+{
+    for (int i = 0; i < n; i++) {
+        air_service(&A);
+    }
+}
+
 static void test_hang_up(void)
 {
     bonded();
+    A.hang_up = true;
     add_readings(1, 3, 120);
     clear();
     write(0, AIR_CHR_RECORDS, "c40101000000");
     write(0, AIR_CHR_RECORDS, "c501");
-    drain();
-    int before = af.disconnects[0];
-    air_tick(&A); /* the same second: not yet */
-    CHECK(af.disconnects[0] == before && A.conn[0].used);
-    af.now += AIR_HANG_UP;
-    air_tick(&A);
-    CHECK(af.disconnects[0] == before + 1 && !A.conn[0].used);
+    svc(1); /* the two records go out */
+    uint32_t seqs[4];
+    CHECK(records_sent(seqs, 4) == 2 && A.conn[0].used);
+    svc(AIR_HANG_UP_TICKS - 1);
+    CHECK(A.conn[0].used); /* time for the last notification */
+    svc(1);
+    CHECK(!A.conn[0].used);
 
     /* Not while the central is still writing. */
     bonded();
+    A.hang_up = true;
     add_readings(1, 2, 120);
     write(0, AIR_CHR_RECORDS, "c40100000000");
     write(0, AIR_CHR_RECORDS, "c501");
-    drain();
-    af.now += AIR_HANG_UP;
+    svc(2);
     write(0, AIR_CHR_CONTROL, "c001"); /* it asks for something more */
-    air_tick(&A);
+    svc(AIR_HANG_UP_TICKS - 1);
     CHECK(A.conn[0].used);
-    af.now += AIR_HANG_UP;
-    air_tick(&A);
+    svc(1);
     CHECK(!A.conn[0].used);
 
     /* Nothing to send: done at the count. */
     bonded();
+    A.hang_up = true;
     write(0, AIR_CHR_RECORDS, "c40100000000");
-    af.now += AIR_HANG_UP;
-    air_tick(&A);
+    svc(AIR_HANG_UP_TICKS);
     CHECK(!A.conn[0].used);
 
-    /* Not before the records: pairing, the handshake, the info. */
+    /* Not before the records: the info, the handshake. */
     bonded();
+    A.hang_up = true;
     write(0, AIR_CHR_CONTROL, "c201");
-    for (int i = 0; i < 5; i++) {
-        af.now++;
-        air_service(&A);
-        air_tick(&A);
-    }
+    svc(50);
     CHECK(A.conn[0].used);
 
     /* Off by the setting, and off for a held link that gets records pushed. */
     bonded();
-    air_set_hang_up(&A, false);
+    A.hang_up = false;
     write(0, AIR_CHR_RECORDS, "c40100000000");
-    af.now += 5;
-    air_tick(&A);
+    svc(20);
     CHECK(A.conn[0].used);
     air_set_hang_up(&A, true);
     air_set_behaviour(&A, 15, AIR_ACCEPT_START | AIR_ACCEPT_TIME, true, 0);
-    af.now += 5;
-    air_tick(&A);
+    svc(20);
     CHECK(A.conn[0].used);
 
     /* The status says what the radio is really doing, and the setting. */

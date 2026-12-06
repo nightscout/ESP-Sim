@@ -65,7 +65,7 @@ static inline bool air_chr_secure(air_chr_t c)
 #define AIR_PREVIOUS 4       /* earlier bond holders remembered for "switching back fails" */
 #define AIR_SESSION (15 * 86400)
 #define AIR_STATE_VERSION 2 /* 2: the replay flag */
-#define AIR_HANG_UP 1       /* seconds of quiet after the records before the sim hangs up */
+#define AIR_HANG_UP_TICKS 3 /* air_service calls (100 ms each on the board) of quiet after the records */
 
 /* The synthetic glucose-to-ADC mapping (NOT the vendor's): adc = BASE + PER * mg/dL. */
 #define AIR_ADC_BASE 1000
@@ -175,6 +175,7 @@ typedef struct {
     uint32_t send_after; /* records with a greater seq are sent */
     int64_t last_rx;     /* the central's last write */
     int64_t done_at;     /* its records went out (or there were none), 0 not yet */
+    uint8_t quiet;       /* air_service calls since then with nothing from the central */
 } air_conn_t;
 
 typedef struct {
@@ -190,8 +191,10 @@ typedef struct {
     uint16_t guard_count;
     char guard_last[80];
     int64_t adv_lost_since; /* the radio stopped advertising without a connect event: since then */
-    /* Hang up AIR_HANG_UP s after the records went out and the central went
-     * quiet (default on). The board is one radio: its controller takes one
+    /* Hang up ~300 ms after the records went out with the central quiet
+     * (default on): bench 2026-12-06, a phone that had released the Air kept
+     * its link up until the sim hung up, and its pump connect in that gap
+     * was dropped. The board is one radio: its controller takes one
      * link per phone, so while a phone holds the Air's link it cannot reach
      * the board's pump. A real Air is a radio of its own. */
     bool hang_up;

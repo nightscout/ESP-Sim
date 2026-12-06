@@ -362,18 +362,6 @@ void air_tick(air_t *a)
         advertise(a, false);
         return;
     }
-    /* Hang up a link whose records are out and whose central has gone quiet
-     * (setting; not a held link that gets records pushed). */
-    int64_t t = a->io->now(a->io->ctx);
-    for (int c = 0; c < AIR_CONNS; c++) {
-        air_conn_t *k = &a->conn[c];
-        if (a->hang_up && !a->st.push_held && k->used && k->done_at && !k->send_left && k->info_pos < 0 &&
-            t - k->done_at >= AIR_HANG_UP && t - k->last_rx >= AIR_HANG_UP) {
-            logf_(a, "link %d: records delivered: hanging up (one link per phone on this board)", c);
-            k->done_at = 0;
-            a->io->disconnect(a->io->ctx, c);
-        }
-    }
     /* A connection the controller started but that never came up (bench,
      * 2026-12-05: 0x3E, the link failed to establish) ends the advertising
      * set, and no connect event follows. Give a real connection a moment to
@@ -476,7 +464,17 @@ void air_service(air_t *a)
             if (!k->send_left) {
                 logf_(a, "link %d: records sent up to %u", c, (unsigned)r->seq);
                 k->done_at = a->io->now(a->io->ctx);
+                k->quiet = 0;
             }
+        }
+        /* Records out, nothing queued, the central quiet for a few calls
+         * (time for the last notification to go): hang up (setting; not a
+         * held link that gets records pushed). */
+        if (a->hang_up && !a->st.push_held && k->used && k->done_at && !k->send_left && k->info_pos < 0 &&
+            budget == BURST && ++k->quiet >= AIR_HANG_UP_TICKS) {
+            logf_(a, "link %d: records delivered: hanging up (one link per phone on this board)", c);
+            k->done_at = 0;
+            a->io->disconnect(a->io->ctx, c);
         }
     }
 }
@@ -921,6 +919,7 @@ int air_on_write(air_t *a, int conn, air_chr_t chr, const uint8_t *p, size_t n)
     }
     int64_t now = a->io->now(a->io->ctx);
     a->conn[conn].last_rx = now;
+    a->conn[conn].quiet = 0;
     switch (chr) {
     case AIR_CHR_CONTROL: control(a, conn, p, n, now); break;
     case AIR_CHR_RECORDS: records(a, conn, p, n); break;
