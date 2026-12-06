@@ -160,6 +160,36 @@ with the AP address `192.168.4.1`, so any name the phone asks for lands on the
 board; other query types get a NOERROR/no-record answer. It starts and stops
 with the access point.
 
+## One link per phone
+
+The board is one radio playing two devices, the pump and the CGM. Its
+Bluetooth controller (ESP32-S3; a RivieraWaves link layer in ROM) takes **one
+link per central device**, across both advertising sets: while a phone is
+linked to the simulated pump it cannot link to the simulated CGM, and the
+other way round. The controller drops that phone's second connect without a
+trace; the phone sees the connect time out (Android: status 147 or 133,
+HCI 0x3E, "failed to establish"), and the board's log shows nothing. No host
+setting changes this. Two different centrals (a phone on the pump and a watch
+on the CGM) are not affected, and real devices, which are two radios, never do
+this.
+
+**For driver and app authors** testing one phone against both sims on one
+board:
+
+1. Close one link before connecting to the other: `disconnect()`, **wait for
+   the disconnect callback**, then `close()`, and only then connect to the other
+   device. Android keeps a link up for a while after an app has released it, and
+   while it is up the board cannot take the phone's other connect.
+2. Retry a failed connect once after about 0.5 s.
+
+Or use two boards, one as the pump and one as the CGM.
+
+What the board does to help: the CareSens Air hangs up about 300 ms after its
+records have gone out (a panel setting, on by default); every advertising set
+that is wanted and has nothing connected is started again if it goes off (a
+link that never came up, or a pairing that stops all sets); and each set's
+start and stop is logged with its device and address.
+
 ## Differences from the Go simulator
 
 - **Deactivating** the pod from the app makes the board a new, unpaired pod.
