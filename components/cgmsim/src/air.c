@@ -340,6 +340,7 @@ void air_init(air_t *a, const air_state_t *st, const air_io_t *io, bool on)
     a->st = *st;
     a->io = io;
     a->on = on;
+    a->hang_up = true;
     for (int i = 0; i < AIR_CONNS; i++) {
         a->conn[i].info_pos = -1;
     }
@@ -360,6 +361,18 @@ void air_tick(air_t *a)
     if (!a->on) {
         advertise(a, false);
         return;
+    }
+    /* Hang up a link whose records are out and whose central has gone quiet
+     * (setting; not a held link that gets records pushed). */
+    int64_t t = a->io->now(a->io->ctx);
+    for (int c = 0; c < AIR_CONNS; c++) {
+        air_conn_t *k = &a->conn[c];
+        if (a->hang_up && !a->st.push_held && k->used && k->done_at && !k->send_left && k->info_pos < 0 &&
+            t - k->done_at >= AIR_HANG_UP && t - k->last_rx >= AIR_HANG_UP) {
+            logf_(a, "link %d: records delivered: hanging up (one link per phone on this board)", c);
+            k->done_at = 0;
+            a->io->disconnect(a->io->ctx, c);
+        }
     }
     /* A connection the controller started but that never came up (bench,
      * 2026-12-05: 0x3E, the link failed to establish) ends the advertising
@@ -462,6 +475,7 @@ void air_service(air_t *a)
             budget--;
             if (!k->send_left) {
                 logf_(a, "link %d: records sent up to %u", c, (unsigned)r->seq);
+                k->done_at = a->io->now(a->io->ctx);
             }
         }
     }
@@ -863,6 +877,7 @@ static void records(air_t *a, int c, const uint8_t *p, size_t n)
         uint8_t f[4] = {0xc4, 0x01};
         put16(f + 2, cnt);
         send(a, c, AIR_CHR_RECORDS, f, sizeof f);
+        k->done_at = cnt ? 0 : a->io->now(a->io->ctx); /* nothing to send: done already */
         logf_(a, "link %d: C4 01 from %u: %u records", c, (unsigned)last, cnt);
     } else if (op == 0xc5 && sub == 0x01) {
         if (!k->asked) {
@@ -905,6 +920,7 @@ int air_on_write(air_t *a, int conn, air_chr_t chr, const uint8_t *p, size_t n)
         return AIR_WRITE_AUTH;
     }
     int64_t now = a->io->now(a->io->ctx);
+    a->conn[conn].last_rx = now;
     switch (chr) {
     case AIR_CHR_CONTROL: control(a, conn, p, n, now); break;
     case AIR_CHR_RECORDS: records(a, conn, p, n); break;
@@ -1007,6 +1023,12 @@ void air_set_switches(air_t *a, bool gap, bool crc_error, bool ended)
     a->st.crc_error = crc_error;
     a->st.ended = ended;
     save(a);
+}
+
+void air_set_hang_up(air_t *a, bool on)
+{
+    a->hang_up = on;
+    logf_(a, "hang up after the records: %s", on ? "on" : "off");
 }
 
 void air_set_rules(air_t *a, uint8_t device_changes, bool refuse_previous, bool same_repair_counts, uint8_t max_conns)
@@ -1122,7 +1144,8 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
                      "\"stored\":%u,\"firstSeq\":%u,\"lastSeq\":%u,\"clockSynced\":%s,\"started\":%s,"
                      "\"acceptStart\":%s,\"acceptTime\":%s,\"pushHeld\":%s,\"handshakeResult\":%u,"
                      "\"gap\":%s,\"crcError\":%s,\"ended\":%s,\"guardCount\":%u,\"guardLast\":\"%s\","
-                     "\"replay\":%s,\"replayAvailable\":%s,\"replayRecords\":%u}",
+                     "\"replay\":%s,\"replayAvailable\":%s,\"replayRecords\":%u,\"hangUp\":%s,"
+                     "\"advertising\":%s}",
                      st->serial, name, addr, (unsigned)st->pin, st->sw / 10, st->sw % 10, st->bonded ? "true" : "false",
                      peer, st->changes_used, st->device_changes, st->n_prev, st->refuse_previous ? "true" : "false",
                      st->same_repair_counts ? "true" : "false", st->max_conns ? st->max_conns : 1, n_used(a),
@@ -1133,6 +1156,8 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
                      (st->accept & AIR_ACCEPT_TIME) ? "true" : "false", st->push_held ? "true" : "false",
                      st->handshake_result, st->gap ? "true" : "false", st->crc_error ? "true" : "false",
                      session_over(a) ? "true" : "false", a->guard_count, guard_esc, air_replaying(a) ? "true" : "false",
-                     a->replay_data ? "true" : "false", a->replay_data ? (unsigned)a->replay_data->count : 0u);
+                     a->replay_data ? "true" : "false", a->replay_data ? (unsigned)a->replay_data->count : 0u,
+                     a->hang_up ? "true" : "false",
+                     (a->io->adv_active ? a->io->adv_active(a->io->ctx) : a->advertising) ? "true" : "false");
     return n < 0 || (size_t)n >= cap ? 0 : (size_t)n;
 }

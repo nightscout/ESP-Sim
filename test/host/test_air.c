@@ -650,6 +650,73 @@ static void test_ended_and_reset(void)
     CHECK(pair(0, &PHONE) == AIR_BOND_FIRST && A.st.changes_used == 0); /* the same phone pairs afresh */
 }
 
+/* The board is one radio: its controller takes one link per phone, so the
+ * sim hangs up soon after the records, leaving the phone free for the pump. */
+static void test_hang_up(void)
+{
+    bonded();
+    add_readings(1, 3, 120);
+    clear();
+    write(0, AIR_CHR_RECORDS, "c40101000000");
+    write(0, AIR_CHR_RECORDS, "c501");
+    drain();
+    int before = af.disconnects[0];
+    air_tick(&A); /* the same second: not yet */
+    CHECK(af.disconnects[0] == before && A.conn[0].used);
+    af.now += AIR_HANG_UP;
+    air_tick(&A);
+    CHECK(af.disconnects[0] == before + 1 && !A.conn[0].used);
+
+    /* Not while the central is still writing. */
+    bonded();
+    add_readings(1, 2, 120);
+    write(0, AIR_CHR_RECORDS, "c40100000000");
+    write(0, AIR_CHR_RECORDS, "c501");
+    drain();
+    af.now += AIR_HANG_UP;
+    write(0, AIR_CHR_CONTROL, "c001"); /* it asks for something more */
+    air_tick(&A);
+    CHECK(A.conn[0].used);
+    af.now += AIR_HANG_UP;
+    air_tick(&A);
+    CHECK(!A.conn[0].used);
+
+    /* Nothing to send: done at the count. */
+    bonded();
+    write(0, AIR_CHR_RECORDS, "c40100000000");
+    af.now += AIR_HANG_UP;
+    air_tick(&A);
+    CHECK(!A.conn[0].used);
+
+    /* Not before the records: pairing, the handshake, the info. */
+    bonded();
+    write(0, AIR_CHR_CONTROL, "c201");
+    for (int i = 0; i < 5; i++) {
+        af.now++;
+        air_service(&A);
+        air_tick(&A);
+    }
+    CHECK(A.conn[0].used);
+
+    /* Off by the setting, and off for a held link that gets records pushed. */
+    bonded();
+    air_set_hang_up(&A, false);
+    write(0, AIR_CHR_RECORDS, "c40100000000");
+    af.now += 5;
+    air_tick(&A);
+    CHECK(A.conn[0].used);
+    air_set_hang_up(&A, true);
+    air_set_behaviour(&A, 15, AIR_ACCEPT_START | AIR_ACCEPT_TIME, true, 0);
+    af.now += 5;
+    air_tick(&A);
+    CHECK(A.conn[0].used);
+
+    /* The status says what the radio is really doing, and the setting. */
+    char js[1400];
+    air_set_behaviour(&A, 15, AIR_ACCEPT_START | AIR_ACCEPT_TIME, false, 0);
+    CHECK(air_status_json(&A, js, sizeof js) > 0 && strstr(js, "\"hangUp\":true") && strstr(js, "\"advertising\":"));
+}
+
 static void test_push_held(void)
 {
     bonded();
@@ -840,6 +907,7 @@ void test_air_all(void)
     test_bond_rules();
     test_connections();
     test_advertising_recovers();
+    test_hang_up();
     test_handshake();
     test_app_info();
     test_start_and_time();

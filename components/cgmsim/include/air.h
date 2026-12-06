@@ -65,6 +65,7 @@ static inline bool air_chr_secure(air_chr_t c)
 #define AIR_PREVIOUS 4       /* earlier bond holders remembered for "switching back fails" */
 #define AIR_SESSION (15 * 86400)
 #define AIR_STATE_VERSION 2 /* 2: the replay flag */
+#define AIR_HANG_UP 1       /* seconds of quiet after the records before the sim hangs up */
 
 /* The synthetic glucose-to-ADC mapping (NOT the vendor's): adc = BASE + PER * mg/dL. */
 #define AIR_ADC_BASE 1000
@@ -172,6 +173,8 @@ typedef struct {
     int16_t info_pos;  /* sensor info being sent: next byte, -1 none */
     uint16_t send_left;
     uint32_t send_after; /* records with a greater seq are sent */
+    int64_t last_rx;     /* the central's last write */
+    int64_t done_at;     /* its records went out (or there were none), 0 not yet */
 } air_conn_t;
 
 typedef struct {
@@ -187,6 +190,11 @@ typedef struct {
     uint16_t guard_count;
     char guard_last[80];
     int64_t adv_lost_since; /* the radio stopped advertising without a connect event: since then */
+    /* Hang up AIR_HANG_UP s after the records went out and the central went
+     * quiet (default on). The board is one radio: its controller takes one
+     * link per phone, so while a phone holds the Air's link it cannot reach
+     * the board's pump. A real Air is a radio of its own. */
+    bool hang_up;
     air_bond_t last_bond;
     int64_t last_bond_t;
     const air_replay_t *replay_data; /* built into the firmware, or NULL */
@@ -236,6 +244,7 @@ void air_set_pin(air_t *a, uint32_t pin);
 void air_set_switches(air_t *a, bool gap, bool crc_error, bool ended);
 void air_set_rules(air_t *a, uint8_t device_changes, bool refuse_previous, bool same_repair_counts, uint8_t max_conns);
 void air_set_behaviour(air_t *a, uint8_t sw, uint8_t accept, bool push_held, uint8_t handshake_result);
+void air_set_hang_up(air_t *a, bool on);
 void air_forget_bond(air_t *a, bool reset_changes); /* the slot empties (and the counter, if asked) */
 /* The recorded session this firmware carries (NULL: none). */
 void air_set_replay_data(air_t *a, const air_replay_t *r);

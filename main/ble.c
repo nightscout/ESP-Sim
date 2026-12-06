@@ -29,6 +29,7 @@
 #include "nimble/nimble_port_freertos.h"
 #include "services/gatt/ble_svc_gatt.h"
 
+#include "adv_watch.h"
 #include "bond_half.h"
 #include "dash_internal.h"
 #include "ypso.h"
@@ -512,12 +513,28 @@ static int pod_gap_event(struct ble_gap_event *event, void *arg);
 static int cgm_gap_event(struct ble_gap_event *event, void *arg);
 static int medtrum_gap_event(struct ble_gap_event *event, void *arg);
 
+static const char *set_name(uint8_t instance)
+{
+    return instance == POD_INSTANCE ? (medtrum_mode ? "Medtrum base" : ypso_mode ? "YpsoPump" : "pod")
+                                    : (cgm_adv_air ? "CareSens Air" : "Dexcom");
+}
+
+/* Every start and stop of a set is logged: which device, why. */
+static void adv_stop(uint8_t instance, const char *why)
+{
+    if (ble_gap_ext_adv_active(instance)) {
+        int rc = ble_gap_ext_adv_stop(instance);
+        ESP_LOGI(TAG, "advertising: set %u (%s) off, %s%s", instance, set_name(instance), why,
+                 rc ? " (stop failed)" : "");
+    }
+}
+
 /* (Re)starts an advertising set with these fields, from addr (NULL: public). */
 static void adv_start(uint8_t instance, const struct ble_hs_adv_fields *fields, const struct ble_hs_adv_fields *rsp,
                       const uint8_t *addr, ble_gap_event_fn *cb)
 {
     if (ble_gap_ext_adv_active(instance)) {
-        ble_gap_ext_adv_stop(instance);
+        ble_gap_ext_adv_stop(instance); /* restarted with new contents: logged as on, below */
     }
     struct ble_gap_ext_adv_params params = {
         .connectable = 1,
@@ -552,10 +569,12 @@ static void adv_start(uint8_t instance, const struct ble_hs_adv_fields *fields, 
     if (rc == 0) {
         rc = ble_gap_ext_adv_start(instance, 0, 0);
     }
-    if (rc == 0 && instance == CGM_INSTANCE) {
+    if (rc == 0 && addr) {
         /* Match it against the address a phone tries to connect to. */
-        ESP_LOGI(TAG, "CGM advertising (set %u) from %02X:%02X:%02X:%02X:%02X:%02X", instance, addr[5], addr[4],
-                 addr[3], addr[2], addr[1], addr[0]);
+        ESP_LOGI(TAG, "advertising: set %u (%s) on, from %02X:%02X:%02X:%02X:%02X:%02X", instance,
+                 set_name(instance), addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+    } else if (rc == 0) {
+        ESP_LOGI(TAG, "advertising: set %u (%s) on, from the board's address", instance, set_name(instance));
     }
     if (rc != 0) {
         ESP_LOGE(TAG, "could not advertise (set %u): %d", instance, rc);
@@ -629,9 +648,7 @@ static void cgm_advertise_now(void)
     memcpy(addr, cgm_adv_addr, 6);
     xSemaphoreGive(adv_mu);
     if (!on) {
-        if (ble_gap_ext_adv_active(CGM_INSTANCE)) {
-            ble_gap_ext_adv_stop(CGM_INSTANCE);
-        }
+        adv_stop(CGM_INSTANCE, "not wanted now");
         return;
     }
     if (air) {
@@ -681,9 +698,7 @@ static void medtrum_advertise_now(void)
     memcpy(sn, medtrum_adv_sn, 4);
     xSemaphoreGive(adv_mu);
     if (!on) {
-        if (ble_gap_ext_adv_active(POD_INSTANCE)) {
-            ble_gap_ext_adv_stop(POD_INSTANCE);
-        }
+        adv_stop(POD_INSTANCE, "not wanted now");
         return;
     }
     /* Manufacturer data: Medtrum's company id 0x4781, the serial (reversed),
@@ -1245,6 +1260,43 @@ static int gap_listen(struct ble_gap_event *e, void *arg)
         break;
     }
     return 0;
+}
+
+/* Once a second (cgm_app): a set that is wanted, has nothing connected on it
+ * and went off (a link that never came up ends it with no connect event) is
+ * started again after a short grace (adv_watch.c). Every pump and CGM kind.
+ *
+ * What this cannot change: the controller (ESP32-S3, RivieraWaves link layer,
+ * r_llm_is_dev_connected in ROM) takes one link per central device. A phone
+ * linked to the pump cannot link to the CGM at the same moment, nor the
+ * other way round: its CONNECT_IND is dropped and its connect times out
+ * (0x3E). Two different centrals (a phone and a watch) are not affected. */
+static adv_watch_t pump_watch, cgm_watch;
+
+void ble_adv_watch(int64_t now)
+{
+    if (!synced) {
+        return;
+    }
+    xSemaphoreTake(adv_mu, portMAX_DELAY);
+    bool cgm_on = cgm_adv_on, air = cgm_adv_air, med_on = medtrum_adv_on;
+    xSemaphoreGive(adv_mu);
+    bool pump_wanted = medtrum_mode ? med_on && medtrum_conn == BLE_HS_CONN_HANDLE_NONE
+                                    : pod_conn == BLE_HS_CONN_HANDLE_NONE;
+    if (adv_watch_due(&pump_watch, pump_wanted, ble_gap_ext_adv_active(POD_INSTANCE), now)) {
+        ESP_LOGW(TAG, "advertising: set 0 (%s) was off with nothing connected: on again", set_name(POD_INSTANCE));
+        if (medtrum_mode) {
+            medtrum_advertise_now();
+        } else {
+            pod_advertise_now();
+        }
+    }
+    /* The Air's own code turns its set off when it has no room for a link. */
+    bool cgm_wanted = cgm_on && (air || cgm_conn == BLE_HS_CONN_HANDLE_NONE);
+    if (adv_watch_due(&cgm_watch, cgm_wanted, ble_gap_ext_adv_active(CGM_INSTANCE), now)) {
+        ESP_LOGW(TAG, "advertising: set 1 (%s) was off with nothing connected: on again", set_name(CGM_INSTANCE));
+        cgm_advertise_now();
+    }
 }
 
 /* One line on the radio's state, for the log (cgm_app, once a minute). */

@@ -107,6 +107,15 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *e = data;
         sta_failures = 0;
         sta_joined = true;
+        if (ap_started) {
+            /* Joined again: the access point (started when joining failed)
+             * goes. It shares the one radio with Bluetooth, and an access
+             * point beside a station is the hardest case for coexistence. */
+            ESP_LOGW(TAG, "joined the saved network: the access point is off again");
+            esp_wifi_set_mode(WIFI_MODE_STA);
+            ap_started = false;
+            dns_stop();
+        }
         ESP_LOGW(TAG, "control panel at http://" IPSTR "/", IP2STR(&e->ip_info.ip));
         if (!sntp_started) {
             sntp_started = true;

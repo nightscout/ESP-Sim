@@ -40,6 +40,7 @@ void ble_air_advertise(void *ctx, bool on, const char *name, const uint8_t addr[
 void ble_air_forget(void *ctx, const air_peer_t *peer);
 bool ble_air_adv_active(void *ctx); /* the CGM's advertising set is on air */
 void ble_diag_line(void);           /* logs the radio's links and advertising sets */
+void ble_adv_watch(int64_t now);    /* once a second: start again a set left off (adv_watch.c) */
 
 /* ble.c: the Medtrum patch's radio half, the medtrum_io_t side. */
 bool ble_medtrum_next_event(void *ctx, medtrum_ev_t *ev, uint32_t timeout_ms);

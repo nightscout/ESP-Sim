@@ -119,6 +119,7 @@ static void tick_task(void *arg)
     for (int i = 0;; i++) {
         if (i % 10 == 0) {
             LOCKED(cgm_tick(&cgm); air_tick(&air));
+            ble_adv_watch((int64_t)time(NULL)); /* outside the lock: it may start a set */
         }
         if (i % 600 == 300) {
             ble_diag_line(); /* once a minute */
@@ -410,6 +411,8 @@ static const char *air_command(const char *cmd, const char *body)
             ESP_LOGW(TAG, "CareSens Air: app key set (kept in NVS, never shown)");
         }
         memset(text, 0, sizeof text);
+    } else if (strcmp(cmd, "airHangUp") == 0) {
+        LOCKED(air_set_hang_up(&air, json_bool(body, "on", true)));
     } else if (strcmp(cmd, "airForgetBond") == 0) {
         LOCKED(air_forget_bond(&air, json_bool(body, "resetChanges", false)));
     } else if (strcmp(cmd, "airReset") == 0) {

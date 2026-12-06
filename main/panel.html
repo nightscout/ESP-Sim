@@ -206,6 +206,7 @@
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airAcceptStartIn"> Accept C0 02 (start)</label>
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airAcceptTimeIn"> Accept C3 02 (time sync)</label>
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airPushIn"> Push new records on a held link <span class="chip warn">UNVERIFIED</span></label>
+        <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airHangUpIn"> Hang up 1 s after the records (this board takes one link per phone)</label>
       </div>
       <div class="actions">
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airGapIn"> Gap (records not stored)</label>
@@ -408,7 +409,7 @@ const KINDS = {0:'No CGM',6:'Dexcom G6',7:'Dexcom G7',10:'CareSens Air'};
 let cgmEdited = {}, cgmStatus = null, cgmFetched = 0, cgmFetchedAt = 0;
 ['cgmGlucoseIn','cgmTrendIn','cgmStateIn','g6Id','cgmSourceIn','cgmIsfIn','cgmIcrIn','cgmBasalIn',
  'airChangesIn','airConnsIn','airPrevIn','airSameIn','airSwIn','airHsIn','airAcceptStartIn','airAcceptTimeIn','airPushIn',
- 'airGapIn','airCrcIn','airEndIn']
+ 'airGapIn','airCrcIn','airEndIn','airHangUpIn']
   .forEach(id=>{ const e=$(id); if(e) e.oninput=()=>cgmEdited[id]=true; });
 
 async function cgmSend(body, done){
@@ -447,6 +448,7 @@ function airBeh(done){ ['airSwIn','airHsIn','airAcceptStartIn','airAcceptTimeIn'
   cgmSend({command:'airBehaviour', sw:+$('airSwIn').value, handshakeResult:+$('airHsIn').value,
     acceptStart:$('airAcceptStartIn').checked, acceptTime:$('airAcceptTimeIn').checked, pushHeld:$('airPushIn').checked}, done); }
 $('airBehSet').onclick = ()=>airBeh('Behaviour applied');
+$('airHangUpIn').onchange = ()=>{ cgmEdited.airHangUpIn=false; cgmSend({command:'airHangUp', on:$('airHangUpIn').checked}, 'Hang-up set'); };
 ['airAcceptStartIn','airAcceptTimeIn','airPushIn'].forEach(i=>$(i).onchange=()=>airBeh('Behaviour applied'));
 ['airGapIn','airCrcIn','airEndIn'].forEach(i=>$(i).onchange=()=>{ ['airGapIn','airCrcIn','airEndIn'].forEach(j=>cgmEdited[j]=false);
   cgmSend({command:'airSwitches', gap:$('airGapIn').checked, crcError:$('airCrcIn').checked, ended:$('airEndIn').checked}, 'Switches set'); });
@@ -471,7 +473,7 @@ function showAir(a, now){
   const set=(id,v)=>{ if(!cgmEdited[id] && document.activeElement!==$(id)){ const e=$(id); if(e.type==='checkbox') e.checked=v; else e.value=v; } };
   set('airChangesIn', a.deviceChanges); set('airConnsIn', String(a.maxConns)); set('airPrevIn', a.refusePrevious); set('airSameIn', a.sameRepairCounts);
   set('airSwIn', a.sw.replace('.','')); set('airHsIn', String(a.handshakeResult)); set('airAcceptStartIn', a.acceptStart);
-  set('airAcceptTimeIn', a.acceptTime); set('airPushIn', a.pushHeld); set('airGapIn', a.gap); set('airCrcIn', a.crcError); set('airEndIn', a.ended);
+  set('airAcceptTimeIn', a.acceptTime); set('airPushIn', a.pushHeld); set('airHangUpIn', a.hangUp); set('airGapIn', a.gap); set('airCrcIn', a.crcError); set('airEndIn', a.ended);
 }
 $('g6New').onclick = ()=>{ const id=$('g6Id').value.trim().toUpperCase();
   if(!sure('Start '+(id?'G6 transmitter '+id:'a new G6 transmitter')+'?')) return;
