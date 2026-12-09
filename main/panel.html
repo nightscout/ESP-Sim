@@ -153,6 +153,8 @@
           <select id="cgmBattery"><option value="0">Normal (3.16 / 3.03 V)</option><option value="1">Low (3.00 / 2.75 V)</option><option value="2">Very low (2.90 / 2.70 V)</option></select></div>
         <div style="flex:0"><button id="cgmBatterySet">Set battery</button></div>
       </div>
+      <div style="margin-top:12px">Sensor code <strong id="g6Code" style="font-size:20px;letter-spacing:2px;font-variant-numeric:tabular-nums">—</strong> <span class="muted" id="g6CodeUse"></span></div>
+      <div class="muted" style="margin-top:4px">Printed on a real G6 sensor: type it in the app when it starts the sensor. Started with a code, the sensor needs no calibrations. Started without one (no code), it asks for two finger-stick calibrations after warm-up, then one a day. Each new sensor (after the app stops one) has a new code.</div>
     </div>
 
     <div class="subbox" id="g7Box" hidden>
@@ -421,7 +423,7 @@ function posixTZ(){
 } catch(e){} })();
 
 /* ---- CGM ---- */
-const CGM_STATES = {1:'Stopped',2:'Warm-up',6:'OK',16:'Session failed',18:'Temporary issue',24:'Expired',25:'Sensor failed',26:'Session ended'};
+const CGM_STATES = {1:'Stopped',2:'Warm-up',4:'Needs first calibration',5:'Needs second calibration',6:'OK',7:'Needs calibration',16:'Session failed',18:'Temporary issue',24:'Expired',25:'Sensor failed',26:'Session ended'};
 const KINDS = {0:'No CGM',6:'Dexcom G6',7:'Dexcom G7',10:'CareSens Air'};
 let cgmEdited = {}, cgmStatus = null, cgmFetched = 0, cgmFetchedAt = 0;
 ['cgmGlucoseIn','cgmTrendIn','cgmStateIn','cgmBattery','g6Id','cgmSourceIn','cgmIsfIn','cgmIcrIn','cgmBasalIn',
@@ -559,6 +561,14 @@ function showCgm(c){
   ['cgmAdv', 'cgmSend', 'cgmDexDebugNote'].forEach(id=>{ $(id).hidden = kind===10; });
   if(kind===10 && c.air) showAir(c.air, now);
   if(kind===6 && document.activeElement!==$('g6Id') && !$('g6Id').value) $('g6Id').value = c.id || '';
+  if(kind===6){
+    $('g6Code').textContent = c.sensorCode || '—';
+    const calsLeft = c.calsNeeded|0;
+    $('g6CodeUse').textContent = !c.sessionStart ? '(no session: type it when the app starts the sensor)'
+      : c.startMode===1 ? '(this session was started with a code)'
+      : c.startMode===2 ? '(started without a code'+(calsLeft ? ': '+calsLeft+' calibration'+(calsLeft>1?'s':'')+' to go after warm-up)' : ')')
+      : '(this session started before codes were simulated, or by the panel)';
+  }
   if(kind===7) $('g7Pair').textContent = (c.name||'—')+(c.id? ', code '+c.id : '');
   $('cgmGlucose').textContent = c.last && c.last.glucose ? c.last.glucose : c.glucose;
   const tt = trendText(c.last);

@@ -40,7 +40,10 @@ typedef enum {
 enum {
     CGM_STATE_STOPPED = 1,
     CGM_STATE_WARMUP = 2,
+    CGM_STATE_G6_FIRST_CALIBRATION = 4,
+    CGM_STATE_G6_SECOND_CALIBRATION = 5,
     CGM_STATE_OK = 6,
+    CGM_STATE_G6_NEEDS_CALIBRATION = 7, /* readings still shown */
     CGM_STATE_G6_SESSION_FAILURE = 16,
     CGM_STATE_G7_TEMPORARY_ISSUE = 18,
     CGM_STATE_G7_EXPIRED = 24,
@@ -133,10 +136,23 @@ typedef struct {
     /* G6 transmitter, added later again (an older save loads stock, battery normal). */
     uint8_t anubis;  /* 1: an Anubis-modded transmitter: 180 days, a 50-minute warm-up, a third slot */
     uint8_t battery; /* cgm_battery_t */
+    /* G6 sensor code. Added later, at the end: an older save loads these
+     * zero, a session started the old way (no calibrations asked for). */
+    char code[5];           /* the code printed on the sensor to put on next, to type in the app */
+    uint8_t start_mode;     /* cgm_g6_start_t: how the app started this session */
+    uint8_t initial_cals;   /* no code: calibrations still needed after warm-up (2, then 1, then 0) */
+    uint16_t code_a, code_b; /* the calibration values the start carried (code), else 0 */
 } cgm_state_t;
 
 /* The battery level the panel sets (G6SensorKit's low is battery B <= 2.75 V, very low <= 2.70 V). */
 typedef enum { CGM_BATTERY_NORMAL = 0, CGM_BATTERY_LOW, CGM_BATTERY_VERY_LOW } cgm_battery_t;
+
+/* How a G6 session was started. */
+typedef enum {
+    CGM_G6_START_OLD = 0,    /* before sensor codes were simulated, or by the panel: no calibrations */
+    CGM_G6_START_CODE = 1,   /* with a sensor code: factory calibrated */
+    CGM_G6_START_NO_CODE = 2, /* without: two calibrations after warm-up, then one a day */
+} cgm_g6_start_t;
 
 typedef struct {
     void *ctx;
@@ -234,6 +250,10 @@ void cgm_exercise(cgm_t *c, uint16_t minutes); /* exercise starting now */
 /* The person's true glucose, mg/dL (tests). */
 int cgm_person_glucose(const cgm_t *c);
 void cgm_new_sensor(cgm_t *c, cgm_kind_t kind, const char *id);
+/* G6 sensor codes: the 30 four-digit codes printed on G6 sensors, and the two
+ * calibration values the app sends for each in the session start (0x26). True
+ * and the values if `code` is one. */
+bool cgm_g6_code_values(const char *code, uint16_t *a, uint16_t *b);
 /* A JSON object describing the CGM, for the panel. */
 size_t cgm_status_json(cgm_t *c, char *out, size_t cap);
 
