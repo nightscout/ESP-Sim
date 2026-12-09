@@ -130,7 +130,13 @@ typedef struct {
     /* G6 receiver slot (0x01: a receiver, pump or watch): the last reading's
      * seq it was sent. `delivered` above is the phone app's slot (0x02). */
     uint32_t delivered_rx;
+    /* G6 transmitter, added later again (an older save loads stock, battery normal). */
+    uint8_t anubis;  /* 1: an Anubis-modded transmitter: 180 days, a 50-minute warm-up, a third slot */
+    uint8_t battery; /* cgm_battery_t */
 } cgm_state_t;
+
+/* The battery level the panel sets (G6SensorKit's low is battery B <= 2.75 V, very low <= 2.70 V). */
+typedef enum { CGM_BATTERY_NORMAL = 0, CGM_BATTERY_LOW, CGM_BATTERY_VERY_LOW } cgm_battery_t;
 
 typedef struct {
     void *ctx;
@@ -142,6 +148,9 @@ typedef struct {
     int64_t (*now)(void *ctx); /* Unix seconds */
     void (*save)(void *ctx, const cgm_state_t *st);
     void (*log)(void *ctx, const char *msg);
+    /* Each subscribe, write and notification, for debugging a phone's setup.
+     * NULL: not logged. */
+    void (*debug)(void *ctx, const char *msg);
     /* The local zone, seconds east of UTC (meal times). NULL: UTC. */
     int32_t (*utc_offset)(void *ctx);
     /* The simulated pump's cumulative delivery, hundredths of a unit, or -1
@@ -164,6 +173,11 @@ typedef struct {
     int64_t connected_at, last_activity;
     uint32_t prev_delivered;  /* this connection's slot's last reading when it began */
     uint8_t slot;             /* G6: 0x01 receiver, 0x02 phone app (also a passive client) */
+    int bounces;              /* G6: links hung up on this reading for already having it */
+    bool bounced;             /* G6: we hung up because this slot already had the reading */
+    bool fresh;               /* G6: this link gave a slot a reading it did not have */
+    bool auth_sub;            /* the link is subscribed to the auth characteristic */
+    int64_t auth_push_at;     /* G6: when to send the Dexcom app's 05 ourselves, if no app logs in (0 none) */
     bool slot_named;          /* G6: this connection's AuthRequestTx said its slot */
     uint32_t pushed_seq;      /* the reading pushed on subscribe before a login (0 none):
                                * counted for the slot it then logs in to, else the app's */
@@ -171,6 +185,7 @@ typedef struct {
     bool advertising;
     int64_t window_end;
     int64_t rx_until;         /* G6: advertise for the receiver slot until then */
+    int64_t force_until;      /* the panel's "advertise now": advertise until then, whatever is due */
 } cgm_t;
 
 /* A fresh G6 transmitter (id NULL: a random one) or G7 sensor, started now.
@@ -198,6 +213,18 @@ void cgm_set_glucose(cgm_t *c, uint16_t glucose, int8_t trend);
 void cgm_set_state(cgm_t *c, uint8_t forced_state);
 void cgm_set_signal_loss(cgm_t *c, bool on);
 void cgm_skip_warmup(cgm_t *c);
+/* Advertise for a window now, though nothing is due (and despite signal loss). */
+void cgm_force_advertise(cgm_t *c);
+/* Stop advertising now, whatever was due: until the next reading. */
+void cgm_stop_advertise(cgm_t *c);
+/* G6: an Anubis-modded transmitter (or stock); the warm-up and lifetime follow. */
+void cgm_set_anubis(cgm_t *c, bool on);
+/* G6: the battery level the transmitter reports (cgm_battery_t). */
+void cgm_set_battery(cgm_t *c, cgm_battery_t level);
+/* G6: the battery status reply (0x23, 12 bytes) with the voltages for the level. */
+size_t cgm_g6_battery_msg(const cgm_state_t *st, int64_t now, uint8_t out[12]);
+/* Make a reading now with a random glucose (40-400), and advertise for it. */
+void cgm_force_reading(cgm_t *c);
 /* The virtual person (CGM_PATTERN_PERSON). 0 keeps a value as it is. */
 void cgm_set_pattern(cgm_t *c, cgm_pattern_t pattern, cgm_insulin_t source, uint16_t isf, uint16_t icr,
                      uint16_t basal_need);

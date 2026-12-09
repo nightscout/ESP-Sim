@@ -145,6 +145,14 @@
         <div style="flex:0"><button class="primary" id="g6New">Start a new G6 transmitter</button></div>
       </div>
       <div class="muted" style="margin-top:8px">Enter this code in the app: the G6 is found by its transmitter ID. A new code pairs a fresh transmitter.</div>
+      <div class="actions" style="margin-top:10px">
+        <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="cgmAnubis"> Anubis (180 days instead of 90, 50-minute warm-up instead of 2 hours)</label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div><label for="cgmBattery">Battery</label>
+          <select id="cgmBattery"><option value="0">Normal (3.16 / 3.03 V)</option><option value="1">Low (3.00 / 2.75 V)</option><option value="2">Very low (2.90 / 2.70 V)</option></select></div>
+        <div style="flex:0"><button id="cgmBatterySet">Set battery</button></div>
+      </div>
     </div>
 
     <div class="subbox" id="g7Box" hidden>
@@ -241,8 +249,17 @@
       </div>
       <div class="actions">
         <button id="cgmSkip">Skip warm-up</button>
-        <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="cgmLoss"> Signal loss (readings missed, backfilled later)</label>
       </div>
+    </div>
+
+    <div class="subbox">
+      <h3>Debug</h3>
+      <div class="actions">
+        <button id="cgmLossBtn">Simulate signal loss</button>
+        <button id="cgmAdv">Advertise now</button>
+        <button id="cgmSend">Send reading now</button>
+      </div>
+      <div class="muted" style="margin-top:8px">Signal loss stops advertising: readings are missed and backfilled later.<span id="cgmDexDebugNote"> Advertise now opens a one-minute window even if nothing is due. Send reading now makes a reading with a random glucose, 40 to 400, and offers it.</span></div>
     </div>
   </section>
 
@@ -407,7 +424,7 @@ function posixTZ(){
 const CGM_STATES = {1:'Stopped',2:'Warm-up',6:'OK',16:'Session failed',18:'Temporary issue',24:'Expired',25:'Sensor failed',26:'Session ended'};
 const KINDS = {0:'No CGM',6:'Dexcom G6',7:'Dexcom G7',10:'CareSens Air'};
 let cgmEdited = {}, cgmStatus = null, cgmFetched = 0, cgmFetchedAt = 0;
-['cgmGlucoseIn','cgmTrendIn','cgmStateIn','g6Id','cgmSourceIn','cgmIsfIn','cgmIcrIn','cgmBasalIn',
+['cgmGlucoseIn','cgmTrendIn','cgmStateIn','cgmBattery','g6Id','cgmSourceIn','cgmIsfIn','cgmIcrIn','cgmBasalIn',
  'airChangesIn','airConnsIn','airPrevIn','airSameIn','airSwIn','airHsIn','airAcceptStartIn','airAcceptTimeIn','airPushIn',
  'airGapIn','airCrcIn','airEndIn','airHangUpIn']
   .forEach(id=>{ const e=$(id); if(e) e.oninput=()=>cgmEdited[id]=true; });
@@ -482,7 +499,11 @@ $('g7New').onclick = ()=>{ if(!sure('Start a new G7 sensor? It makes a new pairi
   cgmSend({command:'cgmNew', kind:7, id:''}, 'Started a G7'); };
 $('cgmStateSet').onclick = ()=>{ cgmEdited.cgmStateIn=false; cgmSend({command:'cgmState', state:+$('cgmStateIn').value}, 'State set'); };
 $('cgmSkip').onclick = ()=>cgmSend({command:'cgmSkipWarmup'}, 'Warm-up skipped');
-$('cgmLoss').onchange = ()=>cgmSend({command:'cgmSignalLoss', on:$('cgmLoss').checked}, $('cgmLoss').checked ? 'Signal lost' : 'Signal back');
+$('cgmAnubis').onchange = ()=>cgmSend({command:'cgmAnubis', on:$('cgmAnubis').checked}, $('cgmAnubis').checked ? 'Anubis transmitter' : 'Stock transmitter');
+$('cgmBatterySet').onclick = ()=>{ cgmEdited.cgmBattery=false; cgmSend({command:'cgmBattery', level:+$('cgmBattery').value}, 'Battery set'); };
+$('cgmAdv').onclick = ()=>{ const stop=cgmStatus&&cgmStatus.advertising; cgmSend({command:stop?'cgmStopAdvertise':'cgmForceAdvertise'}, stop ? 'Stopped advertising' : 'Advertising for a minute'); };
+$('cgmSend').onclick = ()=>cgmSend({command:'cgmForceReading'}, 'Sent a random reading');
+$('cgmLossBtn').onclick = ()=>{ const on=!(cgmStatus&&cgmStatus.signalLoss); cgmSend({command:'cgmSignalLoss', on:on}, on ? 'Signal lost' : 'Signal back'); };
 
 /* The source box: the four ways to make glucose, each with its own settings. */
 /* This firmware's CGM makes glucose two ways (cgmPattern 0, fixed: the panel's value
@@ -534,6 +555,8 @@ function showCgm(c){
   $('g6Box').hidden = kind!==6;
   $('g7Box').hidden = kind!==7;
   $('airBox').hidden = kind!==10;
+  /* The Air's radio is air.c's: advertising and sending a reading on demand are the Dexcoms' only. */
+  ['cgmAdv', 'cgmSend', 'cgmDexDebugNote'].forEach(id=>{ $(id).hidden = kind===10; });
   if(kind===10 && c.air) showAir(c.air, now);
   if(kind===6 && document.activeElement!==$('g6Id') && !$('g6Id').value) $('g6Id').value = c.id || '';
   if(kind===7) $('g7Pair').textContent = (c.name||'—')+(c.id? ', code '+c.id : '');
@@ -548,7 +571,10 @@ function showCgm(c){
   $('cgmLast').textContent = c.last ? (c.last.glucose ? c.last.glucose+' mg/dL' : 'no glucose')+', '+ago(now-c.last.t)+' ago, '+(c.last.sent ? 'sent' : 'not yet sent') : 'none';
   $('cgmLink').textContent = kind===10 && c.air ? (c.air.conns ? c.air.conns+' central(s) connected' : c.signalLoss ? 'signal loss: not advertising' : 'advertising') : c.connected ? 'phone connected' : c.signalLoss ? 'signal loss: not advertising' : c.advertising ? 'advertising' : 'waiting for the next reading';
   if(!cgmEdited.cgmStateIn) $('cgmStateIn').value = String(c.forcedState);
-  $('cgmLoss').checked = c.signalLoss;
+  $('cgmLossBtn').textContent = c.signalLoss ? 'Stop simulating signal loss' : 'Simulate signal loss';
+  $('cgmAdv').textContent = c.advertising ? 'Stop advertising' : 'Advertise now';
+  $('cgmAnubis').checked = !!c.anubis;
+  if(!cgmEdited.cgmBattery && document.activeElement!==$('cgmBattery')) $('cgmBattery').value = String(c.battery||0);
   showPerson(c);
 }
 /* The arrow a Dexcom shows for a rate of change (mg/dL a minute), and its name. */

@@ -34,8 +34,8 @@ static dash_pod_t *the_pod;
  * NULL. */
 static uint8_t boot_pump;
 
-extern const char panel_html_start[] asm("_binary_panel_html_start");
-extern const char panel_html_end[] asm("_binary_panel_html_end");
+extern const uint8_t panel_html_start[] asm("_binary_panel_html_gz_start");
+extern const uint8_t panel_html_end[] asm("_binary_panel_html_gz_end");
 
 /* ---- Wi-Fi ----------------------------------------------------------------- */
 
@@ -182,8 +182,7 @@ static esp_err_t get_index(httpd_req_t *req)
     if (captive_action(req, req->uri, "GET") == PORTAL_REDIRECT_SETUP) {
         return captive_redirect_setup(req);
     }
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, panel_html_start, panel_html_end - panel_html_start);
+    return pages_send_gz(req, panel_html_start, panel_html_end);
 }
 
 static int read_body(httpd_req_t *req, char *buf, size_t size)
@@ -226,8 +225,7 @@ static esp_err_t post_command(httpd_req_t *req)
  * keeps the same handlers. */
 static esp_err_t get_cgm_page(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, panel_html_start, panel_html_end - panel_html_start);
+    return pages_send_gz(req, panel_html_start, panel_html_end);
 }
 
 static esp_err_t redirect_g7(httpd_req_t *req)
@@ -423,6 +421,76 @@ static esp_err_t send_patch(httpd_req_t *req)
     return httpd_resp_send(req, json, (ssize_t)n);
 }
 
+/* GET /patch/log?before=N&max=M: the patch's record log and the app's reads,
+ * for the pump page's Patch history. Sent in chunks: a full answer is larger
+ * than any buffer worth keeping on the handler's stack. */
+typedef struct {
+    httpd_req_t *req;
+    char buf[1024];
+    size_t len;
+    bool failed;
+} chunker_t;
+
+static void chunk_flush(chunker_t *c)
+{
+    if (c->len > 0 && !c->failed) {
+        c->failed = httpd_resp_send_chunk(c->req, c->buf, (ssize_t)c->len) != ESP_OK;
+    }
+    c->len = 0;
+}
+
+static void chunk_emit(void *ctx, const char *s, size_t n)
+{
+    chunker_t *c = ctx;
+    if (c->len + n > sizeof c->buf) {
+        chunk_flush(c);
+    }
+    if (n > sizeof c->buf) {
+        if (!c->failed) {
+            c->failed = httpd_resp_send_chunk(c->req, s, (ssize_t)n) != ESP_OK;
+        }
+        return;
+    }
+    memcpy(c->buf + c->len, s, n);
+    c->len += n;
+}
+
+static esp_err_t send_patch_log(httpd_req_t *req)
+{
+    if (boot_pump != PUMP_MEDTRUM) {
+        return httpd_resp_send_404(req);
+    }
+    char query[48], val[12];
+    long before = 0, max = 0;
+    if (httpd_req_get_url_query_str(req, query, sizeof query) == ESP_OK) {
+        if (httpd_query_key_value(query, "before", val, sizeof val) == ESP_OK) {
+            before = strtol(val, NULL, 10);
+        }
+        if (httpd_query_key_value(query, "max", val, sizeof val) == ESP_OK) {
+            max = strtol(val, NULL, 10);
+        }
+    }
+    if (before < 0 || before > 65535) {
+        before = 0;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    chunker_t *c = calloc(1, sizeof *c);
+    if (!c) {
+        return httpd_resp_send_500(req);
+    }
+    c->req = req;
+    bool ok = medtrum_app_log_json((uint16_t)before, (int)max, chunk_emit, c);
+    if (!ok) {
+        free(c);
+        return httpd_resp_send_500(req);
+    }
+    chunk_flush(c);
+    bool failed = c->failed;
+    free(c);
+    return failed ? ESP_FAIL : httpd_resp_send_chunk(req, NULL, 0);
+}
+
 static esp_err_t post_patch(httpd_req_t *req)
 {
     if (boot_pump != PUMP_MEDTRUM) {
@@ -455,6 +523,10 @@ static void restart(void *arg)
 
 void panel_restart_soon(void)
 {
+    /* The Medtrum base writes its changes to flash a few seconds after they
+     * happen; a restart must not lose them. Here, not in the timer callback:
+     * this task has the stack for a flash write. */
+    medtrum_app_flush();
     static esp_timer_handle_t t;
     const esp_timer_create_args_t args = {.callback = restart, .name = "restart"};
     if (!t) {
@@ -546,8 +618,8 @@ void panel_start(dash_pod_t *pod)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 12288; /* room for the larger handlers */
-    /* 16 routes here, 3 remote (log, history, firmware), 6 settings, 3 pump and
-     * 4 captive (the last is the wildcard catch-all): 32, with headroom. */
+    /* 17 routes here, 3 remote (log, history, firmware), 6 settings, 3 pump and
+     * 4 captive (the last is the wildcard catch-all): 33, with headroom. */
     cfg.max_uri_handlers = 40;
     cfg.uri_match_fn = httpd_uri_match_wildcard; /* for the portal's catch-all */
     httpd_handle_t server = NULL;
@@ -567,6 +639,7 @@ void panel_start(dash_pod_t *pod)
         {.uri = "/ypso", .method = HTTP_POST, .handler = panel_post_ypso},
         {.uri = "/patch", .method = HTTP_GET, .handler = send_patch},
         {.uri = "/patch", .method = HTTP_POST, .handler = post_patch},
+        {.uri = "/patch/log", .method = HTTP_GET, .handler = send_patch_log},
         {.uri = "/tz", .method = HTTP_GET, .handler = get_tz},
         {.uri = "/tz", .method = HTTP_POST, .handler = post_tz},
     };

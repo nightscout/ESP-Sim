@@ -547,6 +547,9 @@ static void test_get_record(void)
     p.delivery.patch_time = 0x11223344;
     p.delivery.timezone_minutes = 60;
 
+    /* The status says 7, but the log holds nothing: a record the log does not
+     * hold is answered with the no-record code and no body. The records
+     * themselves are tested in test_medtrum_log.c. */
     uint8_t req[4] = {3, 0, 0x34, 0x12}; /* index 3, patch 0x1234 */
     medtrum_frag_t resp[MEDTRUM_FRAGS_MAX];
     int n = medtrum_patch_handle(&p, MEDTRUM_CMD_GET_RECORD, 9, req, sizeof req, resp, MEDTRUM_FRAGS_MAX);
@@ -558,16 +561,8 @@ static void test_get_record(void)
         medtrum_decode(&pkt, resp[i].data, resp[i].len);
     }
     CHECK(!pkt.failed && medtrum_complete(&pkt));
-    CHECK(pkt.response_code == MEDTRUM_RESPONSE_OK);
-    CHECK(pkt.len >= 26);
-    if (pkt.len >= 26) {
-        CHECK(pkt.data[6] == 0xAA);          /* valid record header */
-        CHECK(pkt.data[8] == 9);             /* TDD record */
-        CHECK(pkt.data[14] == 0x34 && pkt.data[15] == 0x12); /* patch id */
-        CHECK(pkt.data[16] == 3 && pkt.data[17] == 0);       /* sequence */
-        CHECK(pkt.data[18] == 0x44 && pkt.data[19] == 0x33 && pkt.data[20] == 0x22 && pkt.data[21] == 0x11);
-        CHECK(pkt.data[22] == 0x3c && pkt.data[23] == 0);    /* zone +60 min */
-    }
+    CHECK(pkt.response_code == MEDTRUM_RESPONSE_NO_RECORD);
+    CHECK(pkt.len == 6);
 }
 
 /* A simulated phone: AUTH_REQ -> SYNCHRONIZE -> SUBSCRIBE. */
@@ -746,7 +741,9 @@ static void test_lifecycle(void)
     static const uint8_t state_active[] = {32};
     static const uint8_t state_suspended[] = {69};
     static const uint8_t gettime_pl[] = {188, 81, 1, 0};
-    static const uint8_t stop_pl[] = {1, 0, 41, 0};
+    /* The newest record (12: the commands below write them, test_medtrum_log.c
+     * checks each) and the patch id. */
+    static const uint8_t stop_pl[] = {12, 0, 41, 0};
 
     medtrum_patch_t p;
     uint8_t sn[4] = {217, 249, 118, 170};

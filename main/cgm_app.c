@@ -41,6 +41,13 @@ static void log_line(void *ctx, const char *msg)
     ESP_LOGI(TAG, "%s", msg);
 }
 
+/* Each subscribe, write and notification. Compiled out unless the build's
+ * CONFIG_LOG_MAXIMUM_LEVEL is DEBUG; then esp_log_level_set("cgm", ESP_LOG_DEBUG). */
+static void debug_line(void *ctx, const char *msg)
+{
+    ESP_LOGD(TAG, "%s", msg);
+}
+
 static int32_t utc_offset(void *ctx)
 {
     time_t t = time(NULL);
@@ -102,6 +109,7 @@ static const cgm_io_t io = {
     .now = now_s,
     .save = store_save_cgm,
     .log = log_line,
+    .debug = debug_line,
     .utc_offset = utc_offset,
     .pump_insulin = pump_insulin,
     .on_reading = on_reading,
@@ -425,7 +433,7 @@ static const char *air_command(const char *cmd, const char *body)
 
 /* {"command": "cgmNew", "kind": 0|6|7|10, "id": "81AB7Q", "serial", "pin"},
  * "cgmGlucose" {glucose, trend}, "cgmState" {state}, "cgmSignalLoss" {on},
- * "cgmSkipWarmup", and the Air's "air..." commands.
+ * "cgmSkipWarmup", "cgmAnubis" {on}, "cgmBattery" {level 0-2}, "cgmForceAdvertise", "cgmStopAdvertise", "cgmForceReading", and the Air's "air..." commands.
  * Returns NULL, or what was wrong. */
 const char *cgm_app_command(const char *body)
 {
@@ -531,6 +539,22 @@ const char *cgm_app_command(const char *body)
             return "minutes is 5 to 240";
         }
         LOCKED(cgm_exercise(&cgm, (uint16_t)a));
+    } else if (strcmp(cmd, "cgmAnubis") == 0) {
+        if (!json_number(body, "on", &a)) {
+            return "want {\"on\": true|false}";
+        }
+        LOCKED(cgm_set_anubis(&cgm, a != 0));
+    } else if (strcmp(cmd, "cgmBattery") == 0) {
+        if (!json_number(body, "level", &a) || a < 0 || a > 2) {
+            return "level is 0 (normal), 1 (low) or 2 (very low)";
+        }
+        LOCKED(cgm_set_battery(&cgm, (cgm_battery_t)a));
+    } else if (strcmp(cmd, "cgmForceAdvertise") == 0) {
+        LOCKED(cgm_force_advertise(&cgm));
+    } else if (strcmp(cmd, "cgmStopAdvertise") == 0) {
+        LOCKED(cgm_stop_advertise(&cgm));
+    } else if (strcmp(cmd, "cgmForceReading") == 0) {
+        LOCKED(cgm_force_reading(&cgm));
     } else if (strcmp(cmd, "cgmSkipWarmup") == 0) {
         LOCKED(cgm_skip_warmup(&cgm));
     } else {

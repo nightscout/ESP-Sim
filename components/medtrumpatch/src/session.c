@@ -7,7 +7,7 @@
  */
 #include <string.h>
 
-#include "medtrum.h"
+#include "patch_internal.h"
 
 void medtrum_patch_init(medtrum_patch_t *p, const uint8_t sn[4])
 {
@@ -21,7 +21,11 @@ void medtrum_patch_init(medtrum_patch_t *p, const uint8_t sn[4])
 
 void medtrum_patch_set_state(medtrum_patch_t *p, uint8_t state)
 {
+    /* A state set from outside (the panel, tests) ends or restarts the basal
+     * segment as a halt or a resume would. */
+    medtrum_seg_halt(p, state);
     p->status.state = state;
+    medtrum_seg_resume(p, p->delivery.patch_time);
 }
 
 size_t medtrum_patch_notification(const medtrum_patch_t *p, uint8_t *out, size_t cap)

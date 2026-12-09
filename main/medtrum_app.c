@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 
 #include "app.h"
 #include "esp_random.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
@@ -40,6 +42,19 @@ static const char *TAG = "medtrum";
 #endif
 
 static medtrum_patch_t patch;
+/* The full record log (MEDTRUM_LOG_CAP records, 16 KB) lives in PSRAM, where
+ * the board has it, so internal RAM stays with Wi-Fi, Bluetooth and the web
+ * server. Without PSRAM the patch keeps its small built-in log
+ * (MEDTRUM_LOG_SMALL records) instead. */
+static medtrum_rec_t *log_storage;
+
+/* After every medtrum_patch_init, which forgets the attached storage. */
+static void attach_log(void)
+{
+    if (log_storage != NULL) {
+        medtrum_log_attach(&patch, log_storage, MEDTRUM_LOG_CAP);
+    }
+}
 static medtrum_request_t req;
 static SemaphoreHandle_t mu;
 
@@ -48,6 +63,24 @@ static SemaphoreHandle_t mu;
 static medtrum_status_t saved_status;
 static medtrum_delivery_t saved_delivery;
 static int64_t saved_at_ms;
+/* The log tail as last committed: saved again only when the log grew. */
+static uint16_t saved_log_newest;
+static uint16_t saved_log_patch;
+
+/* A command or a panel change that must reach flash: written by the run loop
+ * after the phone has its answer, at most every FLUSH_MS. A flash write can
+ * take tens of milliseconds (more when NVS has to erase a page), and it used to
+ * sit between a command and its answer, under the lock the radio and the web
+ * server share. A hard power cut loses at most FLUSH_MS of changes; a restart
+ * through the panel (medtrum_app_flush) loses none. */
+static bool dirty;
+#define FLUSH_MS 10000
+
+/* What the next flash write holds, copied under the lock and written outside
+ * it. Static: too big for a stack. flush_mu keeps two writers apart. */
+static medtrum_saved_t flush_st;
+static medtrum_saved_log_t log_buf;
+static SemaphoreHandle_t flush_mu;
 
 /* The draw moves the reservoir every tick; a minute's lag after a hard reboot
  * is honest, where a save per tick would wear the flash for nothing. */
@@ -100,21 +133,92 @@ static void advertise_now(void)
 
 /* ---- persistence -------------------------------------------------------- */
 
+/* Under the lock: copies the newest MEDTRUM_LOG_SAVE records into log_buf.
+ * Returns false when the log has not changed since the last save. */
+static bool snapshot_log_tail(void)
+{
+    uint16_t newest = medtrum_log_newest(&patch);
+    if (newest == saved_log_newest && patch.log.patch_id == saved_log_patch) {
+        return false;
+    }
+    memset(&log_buf, 0, sizeof log_buf);
+    log_buf.magic = MEDTRUM_LOG_MAGIC;
+    log_buf.patch_id = patch.log.patch_id;
+    if (newest != 0) {
+        uint16_t oldest = medtrum_log_oldest(&patch);
+        uint16_t n = (uint16_t)(newest - oldest + 1);
+        if (n > MEDTRUM_LOG_SAVE) {
+            n = MEDTRUM_LOG_SAVE;
+        }
+        log_buf.first_seq = (uint16_t)(newest - n + 1);
+        log_buf.count = n;
+        for (uint16_t i = 0; i < n; i++) {
+            log_buf.recs[i] = *medtrum_log_get(&patch, (uint16_t)(log_buf.first_seq + i));
+        }
+    }
+    saved_log_newest = newest;
+    saved_log_patch = patch.log.patch_id;
+    return true;
+}
+
+/* Under the lock: the model has changed and must reach flash. */
 static void save_state(void)
 {
-    medtrum_saved_t st = {
-        .magic = MEDTRUM_STATE_MAGIC,
-        .version = MEDTRUM_STATE_VERSION,
-        .device_type = patch.device_type,
-        .status = patch.status,
-        .delivery = patch.delivery,
-    };
-    memcpy(st.sn, patch.sn, 4);
-    memcpy(st.sw_version, patch.sw_version, 3);
-    store_save_medtrum(NULL, &st);
-    saved_status = patch.status;
-    saved_delivery = patch.delivery;
-    saved_at_ms = now_ms(NULL);
+    dirty = true;
+}
+
+/* Writes what changed, if it is due: a command's change FLUSH_MS after the
+ * last write, the tick's drift TICK_SAVE_MS after it; `force` writes either
+ * now. Takes the lock only to copy; the flash write runs outside it, so
+ * neither the radio nor the web server waits on it. */
+static void flush_state(bool force)
+{
+    xSemaphoreTake(flush_mu, portMAX_DELAY);
+    bool write = false, write_log = false;
+    xSemaphoreTake(mu, portMAX_DELAY);
+    {
+        int64_t now = now_ms(NULL);
+        bool drift = memcmp(&saved_status, &patch.status, sizeof saved_status) != 0 ||
+                     memcmp(&saved_delivery, &patch.delivery, sizeof saved_delivery) != 0;
+        if ((dirty && (force || now - saved_at_ms >= FLUSH_MS)) ||
+            (drift && (force || now - saved_at_ms >= TICK_SAVE_MS))) {
+            flush_st = (medtrum_saved_t){
+                .magic = MEDTRUM_STATE_MAGIC,
+                .version = MEDTRUM_STATE_VERSION,
+                .device_type = patch.device_type,
+                .status = patch.status,
+                .delivery = patch.delivery,
+            };
+            memcpy(flush_st.sn, patch.sn, 4);
+            memcpy(flush_st.sw_version, patch.sw_version, 3);
+            write_log = snapshot_log_tail();
+            saved_status = patch.status;
+            saved_delivery = patch.delivery;
+            saved_at_ms = now;
+            dirty = false;
+            write = true;
+        }
+    }
+    xSemaphoreGive(mu);
+    if (write) {
+        int64_t t0 = now_ms(NULL);
+        store_save_medtrum(NULL, &flush_st);
+        if (write_log) {
+            store_save_medtrum_log(&log_buf);
+        }
+        int64_t took = now_ms(NULL) - t0;
+        if (took > 100) {
+            ESP_LOGW(TAG, "saving the patch%s took %lld ms", write_log ? " and its log" : "", (long long)took);
+        }
+    }
+    xSemaphoreGive(flush_mu);
+}
+
+void medtrum_app_flush(void)
+{
+    if (mu != NULL) {
+        flush_state(true);
+    }
 }
 
 /* A fresh patch identity, as the reference assigns on activation. The app
@@ -203,15 +307,6 @@ static void medtrum_task(void *arg)
             if (send_status) {
                 status_len = medtrum_patch_notification(&patch, status_payload, sizeof status_payload);
             }
-            /* The tick moves the reservoir and the bolus/basal progress, which
-             * only a command path used to commit: a hard reboot would then
-             * restore a reservoir the patch no longer has. Commit that drift at
-             * most once a minute, and only when it changed. */
-            if (now_ms(NULL) - saved_at_ms >= TICK_SAVE_MS &&
-                (memcmp(&saved_status, &patch.status, sizeof saved_status) != 0 ||
-                 memcmp(&saved_delivery, &patch.delivery, sizeof saved_delivery) != 0)) {
-                save_state();
-            }
         });
         for (int i = 0; i < count; i++) {
             io.notify(io.ctx, frags[i].data, frags[i].len);
@@ -219,22 +314,43 @@ static void medtrum_task(void *arg)
         if (status_len > 0) {
             ble_medtrum_notify_status(NULL, status_payload, status_len);
         }
+        /* After the phone has its answer: what the commands changed, at most
+         * every FLUSH_MS, and the tick's drift (reservoir, bolus and basal
+         * progress) at most once a minute, so a hard reboot does not restore a
+         * reservoir the patch no longer has. */
+        flush_state(false);
     }
     vTaskDelete(NULL);
 }
 
 void medtrum_app_start(void)
 {
+    log_storage = heap_caps_calloc(MEDTRUM_LOG_CAP, sizeof *log_storage, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (log_storage != NULL) {
+        ESP_LOGI(TAG, "record log: %u records in PSRAM", (unsigned)MEDTRUM_LOG_CAP);
+    } else {
+        ESP_LOGW(TAG, "no PSRAM: the record log keeps only the newest %u records", (unsigned)MEDTRUM_LOG_SMALL);
+    }
     mu = xSemaphoreCreateMutex();
+    flush_mu = xSemaphoreCreateMutex();
     medtrum_request_init(&req);
 
     medtrum_saved_t st;
-    bool have = store_load_medtrum(&st) && medtrum_app_state_valid(&st);
+    size_t len = store_load_medtrum(&st);
+    /* An older layout still names the base: keep its serial and model, so the
+     * app keeps its pairing, and start a fresh patch. */
+    bool known = len >= offsetof(medtrum_saved_t, status) && st.magic == MEDTRUM_STATE_MAGIC;
+    bool have = known && len == sizeof st && medtrum_app_state_valid(&st);
     uint8_t sn[4] = MEDTRUM_DEFAULT_SN;
-    if (have) {
+    if (known) {
         memcpy(sn, st.sn, 4);
     }
+    if (known && !have) {
+        ESP_LOGW(TAG, "saved Medtrum state is version %u, this firmware keeps %u: same base, a fresh patch",
+                 (unsigned)st.version, (unsigned)MEDTRUM_STATE_VERSION);
+    }
     medtrum_patch_init(&patch, sn);
+    attach_log();
     patch.device_type = 80;
     patch.sw_version[0] = 12;
     patch.sw_version[1] = 1;
@@ -245,7 +361,19 @@ void medtrum_app_start(void)
         patch.status = st.status;
         patch.delivery = st.delivery;
         patch.delivery.last_ms = INT64_MIN; /* the wall clock restarted */
+        /* The log's saved tail, if it is this patch's. Older records are gone:
+         * reading one answers "no record". */
+        if (store_load_medtrum_log(&log_buf) && log_buf.count > 0 &&
+            log_buf.patch_id == (uint16_t)(patch.delivery.patch_id[0] | (patch.delivery.patch_id[1] << 8))) {
+            medtrum_log_restore(&patch, log_buf.patch_id, log_buf.first_seq, log_buf.recs, log_buf.count);
+            ESP_LOGI(TAG, "record log: #%u-#%u restored", (unsigned)medtrum_log_oldest(&patch),
+                     (unsigned)medtrum_log_newest(&patch));
+        }
     } else {
+        if (known) {
+            patch.device_type = st.device_type;
+            memcpy(patch.sw_version, st.sw_version, 3);
+        }
         medtrum_patch_set_state(&patch, MEDTRUM_STATE_FILLED);
         medtrum_patch_set_reservoir(&patch, (uint16_t)(MEDTRUM_DEFAULT_UNITS * 20));
         medtrum_patch_set_battery(&patch, 5901296); /* 5.97 V / 2.81 V */
@@ -259,6 +387,8 @@ void medtrum_app_start(void)
     saved_status = patch.status;
     saved_delivery = patch.delivery;
     saved_at_ms = now_ms(NULL);
+    saved_log_newest = medtrum_log_newest(&patch);
+    saved_log_patch = patch.log.patch_id;
 
     uint8_t adv[4];
     medtrum_serial_advert_bytes(patch.sn, adv);
@@ -360,6 +490,115 @@ size_t medtrum_app_status_json(char *out, size_t cap)
     return n < cap ? n : 0;
 }
 
+/* ---- the record log for the panel (GET /patch/log) ---------------------- */
+
+#define LOG_JSON_MAX 200 /* records per answer; the page asks for older ones by `before` */
+
+typedef struct {
+    uint16_t seq;
+    medtrum_rec_t r;
+} log_row_t;
+
+/* One record as JSON, its fields named as the app's parser names them.
+ * Amounts are units (0.05 U pulses), rates U/h, times Medtrum seconds. */
+static int record_json(char *out, size_t cap, const log_row_t *row)
+{
+    const medtrum_rec_t *r = &row->r;
+    int n = snprintf(out, cap, "{\"seq\":%u,\"type\":%u", (unsigned)row->seq, (unsigned)r->type);
+    switch (r->type) {
+    case MEDTRUM_REC_BASAL:
+        n += snprintf(out + n, cap - (size_t)n,
+                      ",\"basalType\":%u,\"start\":%u,\"end\":%u,\"reason\":%u,\"rate\":%.2f,\"delivered\":%.2f}",
+                      (unsigned)r->a, (unsigned)r->t0, (unsigned)r->t1, (unsigned)r->b, r->v0 * 0.05, r->v1 * 0.05);
+        break;
+    case MEDTRUM_REC_BOLUS:
+        n += snprintf(out + n, cap - (size_t)n,
+                      ",\"bolusType\":%u,\"cause\":%u,\"start\":%u,\"requested\":%.2f,\"delivered\":%.2f}",
+                      (unsigned)r->a, (unsigned)r->b, (unsigned)r->t0, r->v0 * 0.05, r->v1 * 0.05);
+        break;
+    case MEDTRUM_REC_ALARM:
+    case MEDTRUM_REC_AUTO3:
+        n += snprintf(out + n, cap - (size_t)n, ",\"at\":%u,\"code\":%u}", (unsigned)r->t1, (unsigned)r->v0);
+        break;
+    case MEDTRUM_REC_TIME_SYNC:
+        n += snprintf(out + n, cap - (size_t)n, ",\"before\":%u,\"after\":%u}", (unsigned)r->t0, (unsigned)r->t1);
+        break;
+    default:
+        n += snprintf(out + n, cap - (size_t)n, "}");
+        break;
+    }
+    return n;
+}
+
+bool medtrum_app_log_json(uint16_t before, int max, void (*emit)(void *ctx, const char *s, size_t n), void *ctx)
+{
+    if (mu == NULL) {
+        return false;
+    }
+    if (max <= 0 || max > LOG_JSON_MAX) {
+        max = LOG_JSON_MAX;
+    }
+    /* Copy under the lock, format outside it: the radio task takes the same lock. */
+    log_row_t *rows = malloc((size_t)max * sizeof *rows);
+    medtrum_read_t *reads = malloc(MEDTRUM_READS_CAP * sizeof *reads);
+    if (!rows || !reads) {
+        free(rows);
+        free(reads);
+        return false;
+    }
+    int nrows = 0, nreads = 0;
+    uint16_t newest, oldest, patch_id;
+    uint32_t patch_time, reads_total;
+    LOCKED({
+        newest = medtrum_log_newest(&patch);
+        oldest = medtrum_log_oldest(&patch);
+        patch_id = patch.log.patch_id;
+        patch_time = patch.delivery.patch_time;
+        reads_total = patch.reads.total;
+        uint16_t from = before != 0 && before <= newest ? (uint16_t)(before - 1) : newest;
+        for (uint16_t q = from; newest != 0 && q >= oldest && q != 0 && nrows < max; q--) {
+            rows[nrows].seq = q;
+            rows[nrows].r = *medtrum_log_get(&patch, q);
+            nrows++;
+        }
+        const medtrum_read_t *rd;
+        while (nreads < MEDTRUM_READS_CAP && (rd = medtrum_reads_get(&patch, (uint16_t)nreads)) != NULL) {
+            reads[nreads++] = *rd;
+        }
+    });
+
+    char buf[256];
+    int n = snprintf(buf, sizeof buf,
+                     "{\"patchId\":\"%04X\",\"newest\":%u,\"oldest\":%u,\"patchTime\":%u,\"readsTotal\":%u,"
+                     "\"noRecordCode\":%u,\"records\":[",
+                     patch_id, (unsigned)newest, (unsigned)oldest, (unsigned)patch_time, (unsigned)reads_total,
+                     (unsigned)MEDTRUM_RESPONSE_NO_RECORD);
+    emit(ctx, buf, (size_t)n);
+    for (int i = 0; i < nrows; i++) {
+        n = 0;
+        if (i > 0) {
+            buf[n++] = ',';
+        }
+        n += record_json(buf + n, sizeof buf - (size_t)n, &rows[i]);
+        emit(ctx, buf, (size_t)n);
+    }
+    emit(ctx, "],\"reads\":[", 11);
+    for (int i = 0; i < nreads; i++) {
+        const medtrum_read_t *rd = &reads[i];
+        /* A no-record answer is the simulator's guess at a real patch's. */
+        n = snprintf(buf, sizeof buf,
+                     "%s{\"at\":%u,\"index\":%u,\"patchId\":\"%04X\",\"code\":%u,\"type\":%u,\"unverified\":%s}",
+                     i > 0 ? "," : "", (unsigned)rd->patch_time, (unsigned)rd->index, rd->patch_id,
+                     (unsigned)rd->response_code, (unsigned)rd->type,
+                     rd->response_code == MEDTRUM_RESPONSE_NO_RECORD ? "true" : "false");
+        emit(ctx, buf, (size_t)n);
+    }
+    emit(ctx, "]}", 2);
+    free(rows);
+    free(reads);
+    return true;
+}
+
 /* {"command": "medtrumSetSerial", "sn": "4A12D828"}, "medtrumSetModel" {units:
  * 200|300}, "medtrumSetReservoir" {units}, "medtrumSetState" {state},
  * "medtrumSetFault" {state}, "medtrumReset". Returns NULL, or what was wrong. */
@@ -456,11 +695,14 @@ const char *medtrum_app_command(const char *body)
             uint8_t sn[4];
             memcpy(sn, patch.sn, 4);
             medtrum_patch_init(&patch, sn);
+            attach_log();
             patch.device_type = 80;
             patch.sw_version[0] = 12;
             patch.sw_version[1] = 1;
             patch.sw_version[2] = 3;
-            medtrum_patch_set_state(&patch, MEDTRUM_STATE_FILLED);
+            /* A new patch starts idle, as one fresh from its box: the panel's
+             * state control moves it on to filled before the app can prime. */
+            medtrum_patch_set_state(&patch, MEDTRUM_STATE_IDLE);
             medtrum_patch_set_reservoir(&patch, (uint16_t)(MEDTRUM_DEFAULT_UNITS * 20));
             medtrum_patch_set_battery(&patch, 5901296);
             assign_patch_id();

@@ -604,6 +604,367 @@ static void test_status(void)
 
 static void test_person(void);
 
+/* ---- the panel's force buttons ------------------------------------------------------- */
+
+static void test_g6_force(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "81AB7Q", fk.now);
+    cgm_init(&c, &st, &fio);
+    cgm_skip_warmup(&c);
+    /* Flat (trend 0), so this holds however Fixed mode moves a value with a trend. */
+    cgm_set_glucose(&c, 100, 0);
+    run(&c, 3 * 3600); /* history full */
+    CHECK(c.st.hist[c.st.n_hist - 1].glucose == 100);
+    /* The phone has what there is, so the forced readings are all it asks for. */
+    connect(&c);
+    cgm_on_subscribe(&c, CGM_CHR_AUTH, true);
+    cgm_on_subscribe(&c, CGM_CHR_CONTROL, true);
+    cgm_on_disconnect(&c);
+    uint32_t seq = c.st.hist[c.st.n_hist - 1].seq;
+    int distinct = 0, last_g = -1;
+    for (int k = 0; k < 8; k++) {
+        cgm_force_advertise(&c);
+        CHECK(fk.advertising);
+        cgm_force_reading(&c);
+        const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
+        CHECK(r->seq == seq + 1 + (uint32_t)k && r->glucose >= 40 && r->glucose <= 400);
+        CHECK(r->t == (uint32_t)fk.now);
+        distinct += r->glucose != last_g;
+        last_g = r->glucose;
+        connect(&c);
+        clear_sent();
+        cgm_on_subscribe(&c, CGM_CHR_AUTH, true);
+        cgm_on_subscribe(&c, CGM_CHR_CONTROL, true);
+        cgm_on_subscribe(&c, CGM_CHR_BACKFILL, true);
+        int g = find(CGM_CHR_CONTROL, 0x4f, 0);
+        CHECK(g >= 0 && le16(fk.sent[g].p + 10) == r->glucose);
+        int frames = 0;
+        for (int i = 0; i < fk.n_sent; i++) {
+            frames += fk.sent[i].chr == CGM_CHR_BACKFILL;
+        }
+        CHECK(frames == 0 || k > 0); /* nothing else was missed on the first */
+        cgm_on_disconnect(&c);
+    }
+    /* Stop advertising: even with a reading due, until the next one. */
+    cgm_force_reading(&c);
+    CHECK(fk.advertising);
+    cgm_stop_advertise(&c);
+    CHECK(!fk.advertising);
+    run(&c, 5);
+    CHECK(!fk.advertising);
+    cgm_force_advertise(&c);
+    CHECK(fk.advertising);
+    cgm_stop_advertise(&c);
+    CHECK(!fk.advertising);
+    CHECK(distinct >= 6); /* random, not the same each time */
+    /* The schedule goes on after them, with a later reading. */
+    run(&c, CGM_READING_INTERVAL);
+    CHECK(c.st.hist[c.st.n_hist - 1].seq > seq + 8);
+}
+
+/* ---- G6 battery, Anubis and the battery level ------------------------------------ */
+
+static void test_g6_battery_anubis(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    uint8_t m[12];
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "81AB7Q", fk.now);
+    cgm_init(&c, &st, &fio);
+
+    /* The frame G6SensorKit's own test decodes: 3.16 V, 3.03 V, 717, 31 days, 36 C. */
+    c.st.activated = fk.now - 31 * 86400;
+    size_t n = cgm_g6_battery_msg(&c.st, fk.now, m);
+    const uint8_t want[12] = {0x23, 0x00, 0x3c, 0x01, 0x2f, 0x01, 0xcd, 0x02, 0x1f, 0x24, 0x7b, 0xae};
+    CHECK(n == 12 && memcmp(m, want, 12) == 0);
+    CHECK(crc_ok(m, 12));
+
+    /* Levels: battery B at or under 2.75 V is low, 2.70 V very low, and the status says so. */
+    cgm_set_battery(&c, CGM_BATTERY_LOW);
+    cgm_g6_battery_msg(&c.st, fk.now, m);
+    CHECK(le16(m + 4) == 275 && le16(m + 2) == 300 && m[1] == 0x81);
+    cgm_set_battery(&c, CGM_BATTERY_VERY_LOW);
+    cgm_g6_battery_msg(&c.st, fk.now, m);
+    CHECK(le16(m + 4) == 270 && m[1] == 0x81);
+    uint8_t g[16];
+    cgm_reading_t r = {.t = (uint32_t)fk.now, .seq = 1, .glucose = 100, .state = 6};
+    cgm_g6_glucose_msg(&c.st, &r, 0x4f, g);
+    CHECK(g[1] == 0x81 && crc_ok(g, 16));
+    cgm_set_battery(&c, CGM_BATTERY_NORMAL);
+    cgm_g6_glucose_msg(&c.st, &r, 0x4f, g);
+    CHECK(g[1] == 0);
+
+    /* Over the link: the battery request, and the version's lifetime. */
+    cgm_new_sensor(&c, CGM_G6, "81AB7Q");
+    CHECK(c.st.warmup_done - fk.now == 2 * 3600); /* stock */
+    connect(&c);
+    clear_sent();
+    uint8_t req[2] = {0x22};
+    send_cmd(&c, req, 1);
+    CHECK(fk.n_sent == 1 && fk.sent[0].p[0] == 0x23 && fk.sent[0].n == 12 && crc_ok(fk.sent[0].p, 12));
+    clear_sent();
+    uint8_t ver[2] = {0x4a};
+    send_cmd(&c, ver, 1);
+    CHECK(fk.sent[0].n == 19 && le16(fk.sent[0].p + 13) == 90);
+    cgm_on_disconnect(&c);
+
+    /* Anubis: 180 days, and a warm-up of 50 minutes, even under way. */
+    cgm_set_anubis(&c, true);
+    CHECK(c.st.warmup_done - c.st.session_start == 50 * 60);
+    connect(&c);
+    clear_sent();
+    send_cmd(&c, ver, 1);
+    CHECK(le16(fk.sent[0].p + 13) == 180);
+    cgm_on_disconnect(&c);
+    cgm_new_sensor(&c, CGM_G6, "81AB7Q"); /* a new transmitter keeps the setting */
+    CHECK(c.st.anubis && c.st.warmup_done - c.st.session_start == 50 * 60);
+    run(&c, 49 * 60);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_WARMUP);
+    run(&c, 2 * 60);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
+    /* A warm-up already over is not started again by the toggle. */
+    cgm_set_anubis(&c, false);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
+
+    /* Anubis' third slot (0x03) is served like the receiver's, beside the phone app's. */
+    cgm_set_anubis(&c, true);
+    cgm_set_signal_loss(&c, false);
+    run(&c, CGM_READING_INTERVAL);
+    connect(&c);
+    CHECK(login(&c, "81AB7Q", 0x02) && read_glucose(&c));
+    cgm_on_disconnect(&c);
+    run(&c, 1);
+    connect(&c);
+    CHECK(login(&c, "81AB7Q", 0x03) && read_glucose(&c));
+    cgm_on_disconnect(&c);
+}
+
+/* ---- an app that reconnects at once must not keep a G6 advertising for ever ---------- */
+
+static void test_g6_bounce_loop(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "8G1234", fk.now);
+    cgm_init(&c, &st, &fio);
+    cgm_skip_warmup(&c);
+    run(&c, CGM_READING_INTERVAL);
+    CHECK(fk.advertising);
+    connect(&c);
+    CHECK(login(&c, "8G1234", 0x02) && read_glucose(&c)); /* xDrip has this reading */
+    cgm_on_disconnect(&c);
+    /* ...and reconnects every 2 s, as xDrip does, with no receiver around. */
+    int bounces = 0;
+    for (int i = 0; i < 30; i++) {
+        run(&c, 2);
+        if (!fk.advertising) {
+            break;
+        }
+        connect(&c);
+        CHECK(!login(&c, "8G1234", 0x02));
+        cgm_on_disconnect(&c);
+        bounces++;
+    }
+    CHECK(!fk.advertising && bounces <= 2); /* two bounces, then no more waiting for a receiver */
+}
+
+/* xDrip on the board (2026-12): after its login it came back every ~2 s with no
+ * login, took the pushed reading again and hung up; each link renewed the
+ * receiver's grace, so the G6 advertised the whole window. */
+static void test_g6_passive_reconnect_loop(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "8G1234", fk.now);
+    cgm_init(&c, &st, &fio);
+    cgm_skip_warmup(&c);
+    run(&c, CGM_READING_INTERVAL);
+    CHECK(fk.advertising);
+    connect(&c);
+    cgm_on_subscribe(&c, CGM_CHR_AUTH, true);
+    cgm_on_subscribe(&c, CGM_CHR_CONTROL, true);
+    CHECK(login(&c, "8G1234", 0x02));
+    cgm_on_disconnect(&c);
+    int links = 0;
+    for (int i = 0; i < 30; i++) {
+        run(&c, 1);
+        if (!fk.advertising) {
+            break;
+        }
+        connect(&c);
+        cgm_on_subscribe(&c, CGM_CHR_AUTH, true);
+        cgm_on_subscribe(&c, CGM_CHR_CONTROL, true);
+        run(&c, 1);
+        cgm_on_disconnect(&c); /* the phone hangs up: 0x213 */
+        links++;
+    }
+    CHECK(!fk.advertising && links <= 2);
+}
+
+/* ---- iOS shares one link between the apps on a phone ------------------------------- */
+
+static int count(cgm_chr_t chr, uint8_t op)
+{
+    int n = 0;
+    for (int i = 0; i < fk.n_sent; i++) {
+        n += fk.sent[i].chr == chr && fk.sent[i].n && fk.sent[i].p[0] == op;
+    }
+    return n;
+}
+
+static void g6_ready(cgm_t *c)
+{
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "8G1234", fk.now);
+    cgm_init(c, &st, &fio);
+    cgm_skip_warmup(c);
+    run(c, CGM_READING_INTERVAL);
+    connect(c);
+    clear_sent();
+}
+
+/* Passive CGMBLEKit alone: the simulator plays the Dexcom app, a moment later. */
+static void test_g6_lone_passive(void)
+{
+    static cgm_t c;
+    g6_ready(&c);
+    cgm_on_subscribe(&c, CGM_CHR_AUTH, true);
+    CHECK(count(CGM_CHR_AUTH, 0x05) == 0); /* an app may still log in itself */
+    run(&c, 2);
+    CHECK(fk.n_sent == 1);
+    CHECK_BYTES(fk.sent[0].p, fk.sent[0].n, AUTH_OK, 3);
+    cgm_on_subscribe(&c, CGM_CHR_CONTROL, true);
+    int t = find(CGM_CHR_CONTROL, 0x25, 0), g = find(CGM_CHR_CONTROL, 0x4f, 0);
+    CHECK(t > 0 && g > t);
+    run(&c, 5);
+    CHECK(count(CGM_CHR_AUTH, 0x05) == 1);
+}
+
+/* xDrip (primary) logs in while Trio's CGMBLEKit (passive) watches the same
+ * link: every answer is a notification both see, and the simulator adds no
+ * 05 of its own. Trio subscribes to control on xDrip's 05, then sees the
+ * glucose and time that xDrip asks for. */
+static void test_g6_xdrip_with_observer(void)
+{
+    static cgm_t c;
+    g6_ready(&c);
+    cgm_on_subscribe(&c, CGM_CHR_AUTH, true); /* the first app's subscribe; the second's is not seen */
+    uint8_t tok[10] = {0x01, 1, 2, 3, 4, 5, 6, 7, 8, 0x02};
+    cgm_on_write(&c, CGM_CHR_AUTH, tok, sizeof tok);
+    int a = find(CGM_CHR_AUTH, 0x03, 0);
+    CHECK(a >= 0 && fk.sent[a].n == 17);
+    if (a < 0) {
+        return;
+    }
+    uint8_t want[8], ch[9] = {0x04};
+    cgm_g6_hash("8G1234", tok + 1, want);
+    CHECK_BYTES(fk.sent[a].p + 1, 8, want, 8);
+    cgm_g6_hash("8G1234", fk.sent[a].p + 9, ch + 1);
+    cgm_on_write(&c, CGM_CHR_AUTH, ch, sizeof ch);
+    int ok = find(CGM_CHR_AUTH, 0x05, 0);
+    CHECK(ok > a);
+    if (ok < 0) {
+        return;
+    }
+    CHECK_BYTES(fk.sent[ok].p, fk.sent[ok].n, AUTH_OK, 3);
+    cgm_on_subscribe(&c, CGM_CHR_CONTROL, true);
+    CHECK(count(CGM_CHR_CONTROL, 0x4f) == 0); /* the app asks for itself */
+    send_cmd(&c, (const uint8_t *)"\x30", 1);
+    send_cmd(&c, (const uint8_t *)"\x24", 1);
+    CHECK(count(CGM_CHR_CONTROL, 0x31) == 1 && count(CGM_CHR_CONTROL, 0x25) == 1);
+    run(&c, 3);
+    CHECK(count(CGM_CHR_AUTH, 0x05) == 1);
+    CHECK(c.st.delivered == c.st.hist[c.st.n_hist - 1].seq);
+}
+
+/* Sends a 0x50 backfill request for [start, end] with this id. */
+static void request_backfill(cgm_t *c, uint8_t id, uint32_t start, uint32_t end)
+{
+    uint8_t m[18] = {0x50, 0x05, 0x02, id};
+    m[4] = (uint8_t)start, m[5] = (uint8_t)(start >> 8), m[6] = (uint8_t)(start >> 16), m[7] = (uint8_t)(start >> 24);
+    m[8] = (uint8_t)end, m[9] = (uint8_t)(end >> 8), m[10] = (uint8_t)(end >> 16), m[11] = (uint8_t)(end >> 24);
+    send_cmd(c, m, sizeof m);
+}
+
+/* An app in active mode (the Watch) asks for backfill itself with 0x50: the
+ * readings in its window come as frames with its id, then a 0x51 whose
+ * window, length and CRC match them. A window with no readings gets an empty
+ * 0x51. */
+static void test_g6_backfill_request(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "8G1234", fk.now);
+    cgm_init(&c, &st, &fio);
+    cgm_skip_warmup(&c);
+    cgm_set_glucose(&c, 100, 0);
+    run(&c, 4 * CGM_READING_INTERVAL);
+    CHECK(c.st.n_hist >= 4);
+    if (c.st.n_hist < 4) {
+        return;
+    }
+    connect(&c);
+    CHECK(login(&c, "8G1234", 0x01) && read_glucose(&c));
+
+    const cgm_reading_t *h = c.st.hist;
+    int last = c.st.n_hist - 1, first = last - 3;
+    uint32_t start = (uint32_t)(h[first].t - c.st.activated), end = (uint32_t)(h[last].t - c.st.activated);
+    clear_sent();
+    request_backfill(&c, 7, start, end);
+    uint8_t buf[512];
+    size_t total = 0;
+    int frames = 0;
+    for (int i = 0; i < fk.n_sent; i++) {
+        if (fk.sent[i].chr == CGM_CHR_BACKFILL) {
+            CHECK(fk.sent[i].p[0] == frames + 1 && fk.sent[i].p[1] == 7);
+            memcpy(buf + total, fk.sent[i].p, fk.sent[i].n);
+            total += fk.sent[i].n;
+            frames++;
+        }
+    }
+    int m = find(CGM_CHR_CONTROL, 0x51, 0);
+    CHECK(frames >= 1 && m >= 0);
+    if (m < 0) {
+        return;
+    }
+    const uint8_t *bm = fk.sent[m].p;
+    CHECK(fk.sent[m].n == 20 && crc_ok(bm, 20) && bm[3] == 7);
+    CHECK(le32(bm + 4) == start && le32(bm + 8) == end);
+    CHECK(le32(bm + 12) == total && le16(bm + 16) == cgm_crc16(buf, total));
+    uint8_t data[512];
+    size_t dn = 0;
+    for (size_t off = 0; off < total;) {
+        size_t fl = (total - off) >= 20 ? 20 : total - off;
+        memcpy(data + dn, buf + off + 2, fl - 2);
+        dn += fl - 2;
+        off += fl;
+    }
+    CHECK((dn - 4) / 8 == 4);
+    CHECK(le32(data + 4) == start && le32(data + 4 + 8 * 3) == end);
+    CHECK(le16(data + 4 + 4) == h[first].glucose);
+
+    /* A window before the session's readings: an empty 0x51, no frames. */
+    clear_sent();
+    request_backfill(&c, 8, 0, 1);
+    CHECK(fk.n_sent == 1 && fk.sent[0].p[0] == 0x51 && crc_ok(fk.sent[0].p, 20));
+    CHECK(fk.sent[0].p[3] == 8 && le32(fk.sent[0].p + 12) == 0);
+    cgm_on_disconnect(&c);
+}
+
 void test_cgm_all(void)
 {
     test_formats();
@@ -611,6 +972,13 @@ void test_cgm_all(void)
     test_g6_passive();
     test_g6_active();
     test_g6_slots();
+    test_g6_force();
+    test_g6_bounce_loop();
+    test_g6_passive_reconnect_loop();
+    test_g6_lone_passive();
+    test_g6_xdrip_with_observer();
+    test_g6_backfill_request();
+    test_g6_battery_anubis();
     test_status();
     test_person();
 }

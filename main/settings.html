@@ -69,6 +69,9 @@
     <div class="kv"><span>IDF</span><span><code id="idf">—</code></span></div>
     <div class="kv"><span>Target</span><span><code id="target">—</code></span></div>
     <div class="kv"><span>App image</span><span id="size">—</span></div>
+    <div class="kv"><span>Free memory</span><span id="mem">—</span></div>
+    <div class="kv"><span>Lowest since start</span><span id="memMin">—</span></div>
+    <div class="kv"><span>PSRAM free</span><span id="psram">—</span></div>
     <div class="actions"><button id="reboot" type="button">Reboot</button></div>
   </div>
   <div class="muted" id="msg" role="status" aria-live="polite"></div>
@@ -114,6 +117,12 @@
       $('idf').textContent = f.idf || '—';
       $('target').textContent = f.target || '—';
       $('size').textContent = f.size ? (Math.round(f.size / 1024) + ' KB (' + f.size + ' bytes)') : '—';
+      const m = s.memory || {}, kb = b => Math.round(b / 1024) + ' KB';
+      if (m.free != null) {
+        $('mem').textContent = kb(m.free) + ' (largest block ' + kb(m.largestBlock) + ')';
+        $('memMin').textContent = kb(m.minFree);
+        $('psram').textContent = m.psramTotal ? kb(m.psramFree) + ' of ' + kb(m.psramTotal) : 'none (not fitted or not enabled)';
+      }
       if (!edited && ssid && document.activeElement !== $('ssid')) $('ssid').value = ssid;
     } catch (err) {
       say('Could not reach the board.');

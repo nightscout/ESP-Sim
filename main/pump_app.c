@@ -10,13 +10,12 @@
 
 static const char *TAG = "pump";
 
-extern const char pump_html_start[] asm("_binary_pump_html_start");
-extern const char pump_html_end[] asm("_binary_pump_html_end");
+extern const uint8_t pump_html_start[] asm("_binary_pump_html_gz_start");
+extern const uint8_t pump_html_end[] asm("_binary_pump_html_gz_end");
 
 static esp_err_t get_pump(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, pump_html_start, (ssize_t)(pump_html_end - pump_html_start));
+    return pages_send_gz(req, pump_html_start, pump_html_end);
 }
 
 static esp_err_t redirect_pod(httpd_req_t *req)

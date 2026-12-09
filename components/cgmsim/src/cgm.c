@@ -23,6 +23,11 @@
 #include "person.h"
 
 #define G6_WARMUP (2 * 3600)
+#define G6_WARMUP_ANUBIS (50 * 60) /* G6SensorKit: Anubis warms up in 50 minutes */
+#define G6_LIFE_DAYS 90            /* what the version reply reports: stock 90, Anubis 180 */
+#define G6_LIFE_DAYS_ANUBIS 180
+#define SLOT_ANUBIS 0x03           /* only an Anubis transmitter takes it; served as the receiver's */
+#define G6_LOW_STATUS 0x81         /* the status byte of a low battery */
 #define G6_SESSION (10 * 86400)
 #define G7_WARMUP (27 * 60)
 #define G7_SESSION (10 * 86400 + 12 * 3600) /* 10 days, and the 12-hour grace period */
@@ -39,6 +44,10 @@
 #define SLOT_RX 0x01
 #define SLOT_APP 0x02
 #define RX_GRACE 10 /* seconds of advertising for the receiver slot after a link ends */
+/* G6: how long after the auth subscribe an app may start its own login
+ * (AuthRequestTx) before the simulator plays the Dexcom app and sends 05.
+ * xDrip sends it at once; passive CGMBLEKit never does. */
+#define AUTH_WAIT 2
 #define NO_TREND 0x7f
 
 static const char ID_CHARS[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -72,6 +81,21 @@ static void logf_(cgm_t *c, const char *fmt, ...)
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     c->io->log(c->io->ctx, buf);
+}
+
+/* The per-message lines: debug level. */
+static void logd_(cgm_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void logd_(cgm_t *c, const char *fmt, ...)
+{
+    if (!c->io->debug) {
+        return;
+    }
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    c->io->debug(c->io->ctx, buf);
 }
 
 uint16_t cgm_crc16(const uint8_t *p, size_t n)
@@ -189,6 +213,11 @@ uint8_t cgm_current_state(const cgm_state_t *st, int64_t now)
 
 /* ---- messages ---------------------------------------------------------------- */
 
+static int64_t g6_warmup(const cgm_state_t *st)
+{
+    return st->anubis ? G6_WARMUP_ANUBIS : G6_WARMUP;
+}
+
 static uint32_t tx_time(const cgm_state_t *st, int64_t t)
 {
     return t > st->activated ? (uint32_t)(t - st->activated) : 0;
@@ -199,17 +228,35 @@ size_t cgm_g6_time_msg(const cgm_state_t *st, int64_t now, uint8_t out[16])
     /* 25 status current(4) sessionStart(4) 01000000 crc */
     memset(out, 0, 16);
     out[0] = 0x25;
+    out[1] = st->battery ? G6_LOW_STATUS : 0;
     put32(out + 2, tx_time(st, now));
     put32(out + 6, st->session_start ? tx_time(st, st->session_start) : 0xffffffff);
     out[10] = 0x01;
     return with_crc(out, 14);
 }
 
+size_t cgm_g6_battery_msg(const cgm_state_t *st, int64_t now, uint8_t out[12])
+{
+    /* 23 status voltageA(2) voltageB(2) resistance(2) runtime temperature crc, the
+     * voltages in hundredths of a volt (G6SensorKit's sample: 23003c012f01cd021f24). */
+    static const uint16_t va[] = {316, 300, 290}, vb[] = {303, 275, 270};
+    int lv = st->battery > CGM_BATTERY_VERY_LOW ? CGM_BATTERY_VERY_LOW : st->battery;
+    int64_t days = now > st->activated ? (now - st->activated) / 86400 : 0;
+    out[0] = 0x23;
+    out[1] = lv ? G6_LOW_STATUS : 0;
+    put16(out + 2, va[lv]);
+    put16(out + 4, vb[lv]);
+    put16(out + 6, 717);
+    out[8] = (uint8_t)(days > 255 ? 255 : days);
+    out[9] = 36; /* degrees C */
+    return with_crc(out, 10);
+}
+
 size_t cgm_g6_glucose_msg(const cgm_state_t *st, const cgm_reading_t *r, uint8_t opcode, uint8_t out[16])
 {
     /* 31|4f status seq(4) timestamp(4) glucose(2) state trend crc */
     out[0] = opcode;
-    out[1] = 0;
+    out[1] = st->battery ? G6_LOW_STATUS : 0;
     put32(out + 2, r->seq);
     put32(out + 6, tx_time(st, r->t));
     put16(out + 10, r->glucose);
@@ -269,6 +316,7 @@ static void save(cgm_t *c)
 static void send(cgm_t *c, cgm_chr_t chr, const uint8_t *p, size_t n)
 {
     if (c->connected) {
+        logd_(c, "tx chr %d: %02x... (%u bytes)", (int)chr, n ? p[0] : 0, (unsigned)n);
         c->io->send(c->io->ctx, chr, p, n);
     }
 }
@@ -294,7 +342,7 @@ static void make_reading(cgm_t *c, uint32_t n, int64_t now)
     cgm_state_t *st = &c->st;
     cgm_reading_t r = {
         .t = (uint32_t)(st->activated + (int64_t)n * CGM_READING_INTERVAL),
-        .seq = n + 1,
+        .seq = st->n_hist && st->hist[st->n_hist - 1].seq > n ? st->hist[st->n_hist - 1].seq + 1 : n + 1, /* past a forced one */
         .state = cgm_current_state(st, now),
         .trend = st->trend,
     };
@@ -367,14 +415,21 @@ void cgm_tick(cgm_t *c)
         make_reading(c, n, now);
         st->next_n = n + 1;
         save(c);
+        c->bounces = 0;
         c->window_end = now + WINDOW;
         c->rx_until = c->window_end; /* until a link ends: either slot may come first */
     }
     const cgm_reading_t *r = latest(c);
     bool app_due = r && r->seq != st->delivered;
     bool rx_due = r && st->kind == CGM_G6 && r->seq != st->delivered_rx && now < c->rx_until;
+    if (c->connected && c->auth_push_at && now >= c->auth_push_at) {
+        /* No app logged in: what a phone sees once the Dexcom app has, bonded. */
+        static const uint8_t ok[3] = {0x05, 0x01, 0x01};
+        c->auth_push_at = 0;
+        send(c, CGM_CHR_AUTH, ok, sizeof ok);
+    }
     if (!c->connected) {
-        advertise(c, (app_due || rx_due) && !st->signal_loss && now < c->window_end);
+        advertise(c, ((app_due || rx_due) && !st->signal_loss && now < c->window_end) || now < c->force_until);
     } else if ((c->sent_glucose && now - c->last_activity >= IDLE_END) || now - c->connected_at >= CONN_MAX) {
         logf_(c, "hanging up");
         c->io->disconnect(c->io->ctx);
@@ -392,6 +447,10 @@ void cgm_on_connect(cgm_t *c)
     c->connected_at = c->last_activity = now;
     c->slot = SLOT_APP; /* until an AuthRequestTx names another */
     c->slot_named = false;
+    c->bounced = false;
+    c->fresh = false;
+    c->auth_sub = false;
+    c->auth_push_at = 0;
     c->pushed_seq = 0;
     c->prev_delivered = c->st.delivered;
     logf_(c, "phone connected");
@@ -412,8 +471,16 @@ void cgm_on_disconnect(cgm_t *c)
     c->pushed_seq = 0;
     if (c->st.kind == CGM_G6) {
         /* The receiver slot gets a short chance now, if it has not had the reading. */
-        int64_t until = c->io->now(c->io->ctx) + RX_GRACE;
-        if (c->rx_until > until || c->slot == SLOT_APP) {
+        int64_t now = c->io->now(c->io->ctx);
+        int64_t until = now + RX_GRACE;
+        /* A link that gave no slot anything new (a bounce, or xDrip coming
+         * back without a login for the reading it already has) may only
+         * shorten it: an app that reconnects at once would otherwise renew it
+         * for ever. Two such links and the receiver is not waited for. */
+        if (!c->fresh && !c->bounced && ++c->bounces >= 2) {
+            c->rx_until = now;
+        }
+        if (c->rx_until > until || (c->slot == SLOT_APP && c->fresh)) {
             c->rx_until = until;
         }
     }
@@ -426,6 +493,7 @@ static void delivered(cgm_t *c, const cgm_reading_t *r)
     uint32_t *d = c->slot == SLOT_RX ? &c->st.delivered_rx : &c->st.delivered;
     if (*d != r->seq) {
         *d = r->seq;
+        c->fresh = true;
         save(c);
     }
 }
@@ -454,6 +522,47 @@ static void push_glucose(cgm_t *c)
         return;
     }
     delivered(c, r);
+}
+
+/* G6: the readings first..last (none if first < 0) as a 4-byte header and
+ * 8-byte records, cut into 20-byte frames that start with their number and
+ * the backfill's id; then 0x51 on control with the window, length and CRC. */
+static void g6_backfill(cgm_t *c, int first, int last, uint8_t id, uint32_t start, uint32_t end)
+{
+    const cgm_state_t *st = &c->st;
+    /* Static: this runs on the BLE host task, whose 4 KB stack a ~650-byte
+     * pair of buffers overflows. Callers hold the CGM's mutex. */
+    static uint8_t buf[4 + 8 * CGM_HISTORY];
+    static uint8_t frames[sizeof buf + 2 * 32];
+    size_t total = 0;
+    if (first >= 0) {
+        memset(buf, 0, sizeof buf);
+        size_t n = 4;
+        for (int i = first; i <= last; i++) {
+            const cgm_reading_t *h = &st->hist[i];
+            put32(buf + n, tx_time(st, h->t));
+            put16(buf + n + 4, h->glucose);
+            buf[n + 6] = h->state;
+            buf[n + 7] = (uint8_t)h->trend;
+            n += 8;
+        }
+        uint8_t frame_no = 1;
+        for (size_t off = 0; off < n; off += 18) {
+            size_t k = n - off < 18 ? n - off : 18;
+            uint8_t *f = frames + total;
+            f[0] = frame_no++;
+            f[1] = id;
+            memcpy(f + 2, buf + off, k);
+            send(c, CGM_CHR_BACKFILL, f, k + 2);
+            total += k + 2;
+        }
+    }
+    uint8_t m[20] = {0x51, 0x00, 0x01, id};
+    put32(m + 4, start);
+    put32(m + 8, end);
+    put32(m + 12, (uint32_t)total);
+    put16(m + 16, cgm_crc16(frames, total));
+    send(c, CGM_CHR_CONTROL, m, with_crc(m, 18));
 }
 
 /* The readings the phone missed, before the one it was just sent. */
@@ -486,46 +595,52 @@ static void send_backfill(cgm_t *c)
         send(c, CGM_CHR_CONTROL, done, sizeof done);
         return;
     }
-    /* G6: a 4-byte header and 8-byte records, cut into 20-byte frames that
-     * start with their number and the backfill's id; then 0x51 on control. */
-    uint8_t buf[4 + 8 * CGM_HISTORY] = {0};
-    size_t n = 4;
-    for (int i = first; i <= last; i++) {
-        const cgm_reading_t *h = &st->hist[i];
-        put32(buf + n, tx_time(st, h->t));
-        put16(buf + n + 4, h->glucose);
-        buf[n + 6] = h->state;
-        buf[n + 7] = (uint8_t)h->trend;
-        n += 8;
+    g6_backfill(c, first, last, 0, tx_time(st, st->hist[first].t), tx_time(st, st->hist[last].t));
+}
+
+/* G6 0x50, an app's own backfill request (active mode):
+ * 50 b1 b2 id start(4) end(4) length(4) crc(2), in transmitter time. Answers
+ * with every stored reading in [start, end], or an empty 0x51. */
+static void g6_backfill_request(cgm_t *c, const uint8_t *p, size_t n)
+{
+    if (n < 12) {
+        return;
     }
-    uint8_t frames[sizeof buf + 2 * 32];
-    size_t total = 0;
-    uint8_t frame_no = 1;
-    for (size_t off = 0; off < n; off += 18) {
-        size_t k = n - off < 18 ? n - off : 18;
-        uint8_t *f = frames + total;
-        f[0] = frame_no++;
-        f[1] = 0; /* the backfill's id */
-        memcpy(f + 2, buf + off, k);
-        send(c, CGM_CHR_BACKFILL, f, k + 2);
-        total += k + 2;
+    const cgm_state_t *st = &c->st;
+    uint32_t start = get32(p + 4), end = get32(p + 8);
+    int first = -1, last = -1;
+    for (int i = 0; i < st->n_hist; i++) {
+        uint32_t t = tx_time(st, st->hist[i].t);
+        if (t >= start && t <= end) {
+            if (first < 0) {
+                first = i;
+            }
+            last = i;
+        }
     }
-    uint8_t m[20] = {0x51, 0x00, 0x01, 0x00};
-    put32(m + 4, tx_time(st, st->hist[first].t));
-    put32(m + 8, tx_time(st, st->hist[last].t));
-    put32(m + 12, (uint32_t)total);
-    put16(m + 16, cgm_crc16(frames, total));
-    send(c, CGM_CHR_CONTROL, m, with_crc(m, 18));
+    logf_(c, "backfill request: %d readings", first < 0 ? 0 : last - first + 1);
+    g6_backfill(c, first, last, p[3], start, end);
 }
 
 void cgm_on_subscribe(cgm_t *c, cgm_chr_t chr, bool on)
 {
+    logd_(c, "%s chr %d", on ? "subscribe" : "unsubscribe", (int)chr);
     c->last_activity = c->io->now(c->io->ctx);
+    if (chr == CGM_CHR_AUTH) {
+        c->auth_sub = on;
+    }
     if (!on) {
         return;
     }
     switch (chr) {
     case CGM_CHR_AUTH: {
+        if (c->st.kind == CGM_G6 && !c->slot_named) {
+            /* An app may log in itself (xDrip): its own 05 then goes to every
+             * app on the link. iOS shares one link between the apps and
+             * subscribes only once, so this is the only subscribe we see. */
+            c->auth_push_at = c->io->now(c->io->ctx) + AUTH_WAIT;
+            break;
+        }
         /* What a phone sees once the Dexcom app has logged in, bonded. */
         static const uint8_t ok[3] = {0x05, 0x01, 0x01};
         send(c, CGM_CHR_AUTH, ok, sizeof ok);
@@ -582,7 +697,7 @@ static void g6_control(cgm_t *c, const uint8_t *p, size_t n, int64_t now)
         if (n >= 5) {
             uint32_t start = get32(p + 1);
             st->session_start = st->activated + start;
-            st->warmup_done = st->session_start + G6_WARMUP;
+            st->warmup_done = st->session_start + g6_warmup(st);
             st->forced_state = 0;
             save(c);
             logf_(c, "sensor session started");
@@ -624,10 +739,17 @@ static void g6_control(cgm_t *c, const uint8_t *p, size_t n, int64_t now)
         m[1] = 0x00;
         send(c, CGM_CHR_CONTROL, m, with_crc(m, 2));
         break;
-    case 0x4a: { /* version: firmware 1.6.5.25, expiry 112 days */
+    case 0x22: /* battery status */
+        send(c, CGM_CHR_CONTROL, m, cgm_g6_battery_msg(st, now, m));
+        break;
+    case 0x50: /* backfill */
+        g6_backfill_request(c, p, n);
+        break;
+    case 0x4a: { /* version: firmware 1.6.5.25, expiry 90 days (Anubis 180) */
         static const uint8_t tmpl[17] = {0x4b, 0x00, 0x01, 0x06, 0x05, 0x19, 0xdf, 0x29, 0x00,
                                          0x00, 0x51, 0x00, 0x03, 0x70, 0x00, 0xf0, 0x00};
         memcpy(m, tmpl, 17);
+        put16(m + 13, st->anubis ? G6_LIFE_DAYS_ANUBIS : G6_LIFE_DAYS);
         send(c, CGM_CHR_CONTROL, m, with_crc(m, 17));
         break;
     }
@@ -647,17 +769,23 @@ void cgm_on_write(cgm_t *c, cgm_chr_t chr, const uint8_t *p, size_t n)
     if (n == 0) {
         return;
     }
+    logd_(c, "rx chr %d: %02x... (%u bytes)", (int)chr, p[0], (unsigned)n);
     if (chr == CGM_CHR_AUTH) {
         if (p[0] == 0x01 && n >= 9 && c->st.kind == CGM_G6) {
             /* AuthRequestTx: 01 token(8) slot. Answer 03 hash(token) challenge. */
-            c->slot = n >= 10 && p[9] == SLOT_RX ? SLOT_RX : SLOT_APP;
+            c->slot = n >= 10 && (p[9] == SLOT_RX || (p[9] == SLOT_ANUBIS && c->st.anubis)) ? SLOT_RX : SLOT_APP;
             c->slot_named = true;
+            c->auth_push_at = 0; /* this app logs in itself */
             c->prev_delivered = c->slot == SLOT_RX ? c->st.delivered_rx : c->st.delivered;
             const cgm_reading_t *r = latest(c);
             if (r && r->seq == c->prev_delivered && c->io->now(c->io->ctx) < c->window_end) {
                 /* This slot already has this window's reading: the other's turn. */
                 logf_(c, "slot %u already has reading %u: hanging up", (unsigned)c->slot, (unsigned)r->seq);
                 c->pushed_seq = 0;
+                c->bounced = true;
+                if (++c->bounces >= 2) {
+                    c->rx_until = now; /* an app that keeps coming back: stop waiting for a receiver */
+                }
                 c->io->disconnect(c->io->ctx);
                 return;
             }
@@ -671,6 +799,10 @@ void cgm_on_write(cgm_t *c, cgm_chr_t chr, const uint8_t *p, size_t n)
             dash_random(c->challenge, 8);
             memcpy(c->auth_value + 9, c->challenge, 8);
             c->auth_len = 17;
+            /* Read (CGMBLEKit active mode) or notified (xDrip, which waits for it). */
+            if (c->auth_sub) {
+                send(c, CGM_CHR_AUTH, c->auth_value, c->auth_len);
+            }
         } else if (p[0] == 0x04 && n >= 9 && c->auth_len == 17) {
             /* AuthChallengeTx: 04 hash(challenge). */
             uint8_t want[8];
@@ -681,6 +813,11 @@ void cgm_on_write(cgm_t *c, cgm_chr_t chr, const uint8_t *p, size_t n)
             c->auth_value[2] = c->authed ? 0x01 : 0x02; /* bonded: no Bluetooth pairing is asked for */
             c->auth_len = 3;
             logf_(c, "app %s the G6 login", c->authed ? "passed" : "failed");
+            /* Notified, as a real G6 does: an app observing the link (passive
+             * CGMBLEKit) waits for this 05 before it subscribes to control. */
+            if (c->auth_sub) {
+                send(c, CGM_CHR_AUTH, c->auth_value, c->auth_len);
+            }
         }
         /* 06 keep-alive and 07 bond request need no answer. */
         return;
@@ -731,6 +868,50 @@ void cgm_set_state(cgm_t *c, uint8_t forced_state)
     save(c);
 }
 
+void cgm_force_advertise(cgm_t *c)
+{
+    c->force_until = c->io->now(c->io->ctx) + WINDOW;
+    cgm_tick(c);
+}
+
+void cgm_stop_advertise(cgm_t *c)
+{
+    int64_t now = c->io->now(c->io->ctx);
+    c->force_until = 0;
+    c->window_end = now;
+    c->rx_until = now;
+    cgm_tick(c);
+}
+
+void cgm_force_reading(cgm_t *c)
+{
+    cgm_state_t *st = &c->st;
+    int64_t now = c->io->now(c->io->ctx);
+    if (st->kind == CGM_OFF || st->kind == CGM_AIR) {
+        return;
+    }
+    /* An extra reading, stamped now, with a random glucose. The schedule is not
+     * touched; the next reading's seq just carries on past this one. */
+    make_reading(c, st->n_hist ? latest(c)->seq : 0, now);
+    cgm_reading_t *r = &st->hist[st->n_hist - 1];
+    r->t = (uint32_t)now;
+    if (r->state == CGM_STATE_OK) {
+        uint8_t rnd[2];
+        dash_random(rnd, sizeof rnd);
+        r->glucose = (uint16_t)(40 + ((rnd[0] << 8) | rnd[1]) % 361);
+        logf_(c, "forced reading %u: %u mg/dL", (unsigned)r->seq, (unsigned)r->glucose);
+    }
+    c->bounces = 0;
+    c->window_end = now + WINDOW;
+    c->rx_until = c->window_end;
+    c->force_until = 0;
+    save(c);
+    if (c->connected) {
+        c->io->disconnect(c->io->ctx); /* so the app's next connection asks for it again */
+    }
+    cgm_tick(c);
+}
+
 void cgm_set_signal_loss(cgm_t *c, bool on)
 {
     c->st.signal_loss = on;
@@ -738,6 +919,29 @@ void cgm_set_signal_loss(cgm_t *c, bool on)
     if (on && c->connected) {
         c->io->disconnect(c->io->ctx);
     }
+}
+
+void cgm_set_anubis(cgm_t *c, bool on)
+{
+    cgm_state_t *st = &c->st;
+    int64_t now = c->io->now(c->io->ctx);
+    st->anubis = on;
+    /* A warm-up under way takes the new length; one already over stays over. */
+    if (st->kind == CGM_G6 && st->session_start && now < st->warmup_done) {
+        st->warmup_done = st->session_start + g6_warmup(st);
+    }
+    save(c);
+    if (c->connected) {
+        c->io->disconnect(c->io->ctx); /* the app reads the version again */
+    }
+    logf_(c, "transmitter is now %s", on ? "an Anubis (180 days, 50-minute warm-up)" : "stock (90 days, 2-hour warm-up)");
+}
+
+void cgm_set_battery(cgm_t *c, cgm_battery_t level)
+{
+    c->st.battery = (uint8_t)level;
+    save(c);
+    logf_(c, "battery set to %s", level == CGM_BATTERY_NORMAL ? "normal" : level == CGM_BATTERY_LOW ? "low" : "very low");
 }
 
 void cgm_skip_warmup(cgm_t *c)
@@ -781,6 +985,11 @@ void cgm_new_sensor(cgm_t *c, cgm_kind_t kind, const char *id)
     fresh.icr = c->st.icr;
     fresh.basal_need = c->st.basal_need;
     fresh.person = c->st.person;
+    fresh.anubis = c->st.anubis;
+    fresh.battery = c->st.battery;
+    if (kind == CGM_G6) {
+        fresh.warmup_done = fresh.session_start + g6_warmup(&fresh);
+    }
     c->st = fresh;
     save(c);
     char name[16];
@@ -857,10 +1066,10 @@ size_t cgm_status_json(cgm_t *c, char *out, size_t cap)
     int64_t next_t = person ? person_next_meal(c, now, &next_g, &next_f) : 0;
     int64_t last_t = person ? person_last_meal(c, now, &last_g, &last_f) : 0;
     int k = snprintf(out + n, cap - n,
-                     ",\"pattern\":%u,\"insulinSource\":%u,\"isf\":%u,\"icr\":%u,\"basalNeed\":%u,"
+                     ",\"anubis\":%s,\"battery\":%u,\"pattern\":%u,\"insulinSource\":%u,\"isf\":%u,\"icr\":%u,\"basalNeed\":%u,"
                      "\"trueGlucose\":%d,\"iob\":%.2f,\"iobBasal\":%.2f,\"nextMeal\":%lld,\"nextMealGrams\":%u,\"nextFood\":\"%s\","
                      "\"lastMeal\":%lld,\"lastMealGrams\":%u,\"lastFood\":\"%s\"",
-                     st->pattern, st->insulin_source, st->isf, st->icr, st->basal_need,
+                     st->anubis ? "true" : "false", st->battery, st->pattern, st->insulin_source, st->isf, st->icr, st->basal_need,
                      person ? cgm_person_glucose(c) : 0, person ? (double)person_insulin_acting(c) : 0.0, person ? (double)person_insulin_basal(c) : 0.0,
                      (long long)next_t, next_g, next_t ? cgm_food_name(next_f) : "", (long long)last_t, last_g,
                      last_t ? cgm_food_name(last_f) : "");

@@ -75,6 +75,30 @@ The flash is laid out in two app slots for this (`partitions.csv`). A board
 flashed before then needs one USB flash to move to that layout; the saved
 pump, CGM, Bluetooth bonds and Wi-Fi stay where they are and are kept.
 
+### PSRAM
+
+`sdkconfig.defaults` turns on the octal PSRAM of an ESP32-S3R8
+(8 MB). The Medtrum record log lives there, which leaves the chip's internal
+RAM to Wi-Fi, Bluetooth and the web server. A board without PSRAM still boots
+and keeps a smaller log (see [Medtrum record log](#medtrum-record-log)).
+
+The defaults only fill in a new `sdkconfig`. If your tree was built before
+PSRAM was added here, its `sdkconfig` still has PSRAM off: turn it on before building, or delete
+`sdkconfig` to start again from the defaults (that also drops anything you set
+in `idf.py menuconfig`).
+
+```bash
+idf.py menuconfig
+```
+
+In *Component config → ESP PSRAM*, tick *Support for external, SPI-connected
+RAM*. Under *SPI RAM config*, set the mode to *Octal Mode PSRAM* and tick
+*Ignore PSRAM when not found*.
+
+To check it on the board, look for `record log: 1024 records in PSRAM` in the
+monitor at start-up, or *PSRAM free* on the settings page (`/settings`).
+*None* there means the board has no PSRAM or the build has it off.
+
 ## Using it
 
 At boot the board advertises as an unpaired DASH pod named ` :: Fake POD ::`.
@@ -132,6 +156,52 @@ On the Medtrum base, `POST /patch` takes `medtrumSetSerial` (8 hex digits the
 app accepts), `medtrumNewSerial` (a fresh one in the same model, so the app
 forgets the base it paired with), `medtrumSetModel`, `medtrumSetReservoir`,
 `medtrumSetState`, `medtrumSetFault`, `medtrumCrash` and `medtrumReset`.
+
+### Medtrum record log
+
+The simulated patch keeps a record log, as a real patch does, and answers the
+app's history read (GetRecord) from it. Each patch's log starts at #1 with a
+time sync at its first clock set, and the status advertises the newest record.
+The patch writes:
+
+- a time sync at **every** clock set (SetTime and SetTimeZone), with the clock
+  before and after;
+- a basal segment when the segment **ends**: the schedule a temp basal
+  interrupts, a temp basal that runs out, is cancelled or is replaced, the
+  running segment at a suspend (end reason 6), a stop (16), or a fault or
+  max-limit halt set from the panel. So records are in write order, not time
+  order;
+- a bolus record when the bolus ends: cause 0 if it ran to its end, 32 if it
+  was cancelled, replaced, stopped or the reservoir ran dry;
+- an alarm record (code 4) right after a suspend's segment, and a type-8
+  record (code 1) at a resume.
+
+Delivered amounts are what the simulator took from the reservoir. No daily
+total (type 9) is written, and a read never writes anything. A record the log
+does not hold (0, past the newest, wrapped away, or another patch's id) is
+answered with code `0xFE`. What a real patch answers there is not known, so the
+code is made up to mean nothing to either reference app. The pump page marks
+those answers **unverified**. The layouts and moments come from Rockit's
+Medtrum driver and its bench runs on a real patch. Behaviour not confirmed on a
+real patch is marked `VERIFY` in `components/medtrumpatch`.
+
+On a board with PSRAM (an ESP32-S3R8), the log holds the newest 1024 records
+there, about a whole patch's life at a temp basal every 5 minutes. A board
+without PSRAM keeps only the newest 64, some 5 hours of that, which is enough
+for an app that reads as it goes. **Only the newest 128 survive a restart of
+the board** (NVS has no room for more). After a restart, an older record
+answers as if the log had wrapped.
+
+The base writes its changes to flash after it has answered the phone, at most
+every 10 seconds, so a flash write never delays a command. A restart through
+the control panel writes them first. A hard power cut can lose the last 10
+seconds. The pump page's **Patch history** (`GET /patch/log`)
+lists the records the patch wrote and the reads the app made, to compare with
+the app's own history.
+
+Firmware with the record log saves the Medtrum state in a new layout. The
+first boot after updating keeps the base's serial and model but starts a fresh
+patch: activate a new one from the app.
 
 ## Captive portal
 
@@ -243,7 +313,7 @@ so they build with plain `cc`.
 | Lane | Command | Covers |
 |---|---|---|
 | Core, CGM, YpsoPump (default) | `make -C test/host` | The pod core, the CGM (G6, G7, CareSens Air) and YpsoPump state machines |
-| Medtrum | `make -C test/host medtrum` | The Medtrum patch, delivery draw and serial helpers |
+| Medtrum | `make -C test/host medtrum` | The Medtrum patch, its record log, delivery draw and serial helpers |
 | Captive portal | `make -C test/host portal` | The portal decision matrix: Apple/Android/Windows probes, `/fwlink`, root and cookie, `/setup`, methods, NULL inputs |
 | Bonds | `make -C test/host bonds` | Which bonds a pump or CGM swap forgets: one half only, each device once, the mark taken off |
 | DNS | `make -C test/host dns` | The DNS answer builder: compression pointer, trailing dot, non-A, truncated query, echoed id |

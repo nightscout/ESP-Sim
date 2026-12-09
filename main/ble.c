@@ -1694,7 +1694,10 @@ void ble_medtrum_advertise(void *ctx, bool on, const uint8_t sn[4])
         memcpy(medtrum_adv_sn, sn, 4);
     }
     xSemaphoreGive(adv_mu);
+    /* medtrum_adv_sn holds the advertisement's order, which is the typed serial
+     * reversed (see medtrum_serial.h). Log the serial as the user types it and
+     * the panel shows it, so the two agree. */
     ESP_LOGI(TAG, "Medtrum %s, serial %02X%02X%02X%02X", on ? "advertising" : "not advertising",
-             medtrum_adv_sn[0], medtrum_adv_sn[1], medtrum_adv_sn[2], medtrum_adv_sn[3]);
+             medtrum_adv_sn[3], medtrum_adv_sn[2], medtrum_adv_sn[1], medtrum_adv_sn[0]);
     medtrum_advertise_now();
 }

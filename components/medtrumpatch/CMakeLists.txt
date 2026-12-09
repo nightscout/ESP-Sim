@@ -6,6 +6,7 @@ idf_component_register(
         src/crypto.c
         src/delivery.c
         src/frame.c
+        src/log.c
         src/request.c
         src/session.c
         src/status.c
