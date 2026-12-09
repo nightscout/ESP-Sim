@@ -191,13 +191,14 @@ nav; `/pump` and `/settings` are their own pages.
 |---|---|---|
 | `/` | Home: what is simulated right now (the pump and the CGM, with each one's status), the firmware card and the pod's comms counters | |
 | `/cgm` | The CGM page: the sensor selector, the sensor's own box (pairing code, states) and the glucose source with its settings (the same file as `/`) | `/g7` -> `/cgm` |
-| `/pump` | The pump page: simulator selector and the pod, YpsoPump or Medtrum controls | `/pod`, `/medtrum` -> `/pump` |
+| `/pump` | The pump page: simulator selector and the pod, YpsoPump, Medtrum or Tandem controls | `/pod`, `/medtrum` -> `/pump` |
 | `/settings` | Network, clock, firmware and reboot | |
 | `/setup` | The captive portal's Wi-Fi-or-skip sheet | |
 
 The JSON and form endpoints keep the panel's names: `GET /status` and
 `POST /command` for the pod, `GET /ypso` and `POST /ypso` for the YpsoPump,
-`GET /patch` and `POST /patch` for the Medtrum base, and the CGM's
+`GET /patch` and `POST /patch` for the Medtrum base, `GET /tandem` and
+`POST /tandem` for the Tandem pump, and the CGM's
 `/cgm/status` and `/cgm/command`. `GET /settings/status` is what the settings
 page polls; `POST /settings/wifi` behaves like `/wifi`, `POST /settings/forget`
 clears the saved network, `POST /settings/reboot` restarts, and
@@ -306,12 +307,14 @@ is kept byte for byte: see the tests.
 |---|---|
 | `components/cgmsim/` | The simulated Dexcom G6 transmitter and G7 sensor, the simulated CareSens Air (`air.c`), and the virtual person (`person.c`), as portable C |
 | `components/ypsosim/` | The simulated YpsoPump, as portable C |
+| `components/tandemsim/` | The simulated Tandem pump, as portable C: the message codec generated from faketandem (`tandem_msgs.h`), framing, pairing, the pump and its handlers |
 | `components/portalsim/` | The captive-portal request decision, as portable C |
 | `components/dashpod/` | The pod, as portable C: crypto (AES-CCM, CMAC, X25519, Milenage; AES, SHA-256 and P-256 from mbedTLS), messages, link layer, pairing (DASH and Omnipod 5), EAP-AKA, commands, responses, state machine |
 | `main/` | The ESP32 side: NimBLE GATT and advertising for both devices (`ble.c`), the CGM's clock and commands (`cgm_app.c`), NVS (`store.c`), Wi-Fi and the HTTP panel (`panel.c`, `panel.html`) |
 | `test/host/` | Host tests (macOS) |
 | `tools/golden/` | Generates `test/host/golden_dash.h` by running the upstream Go code |
 | `tools/o5golden/` | Generates `test/host/golden_o5.h` by running OmnipodKit's Omnipod 5 code |
+| `tools/tandemgen/` | Generates the Tandem pump's message codec and `test/host/golden_tandem.h` from faketandem's Go code, and runs the C pump against faketandem |
 
 ## Tests
 
@@ -333,10 +336,16 @@ from ESP-IDF's copy. They check:
 The portal, DNS and screen lanes are separate: they need neither mbedTLS nor
 ESP-IDF, so they build with plain `cc`.
 
+On GitHub, `.github/workflows/ci.yml` builds the firmware in Espressif's
+ESP-IDF image and runs every lane below on each pull request and on `main`,
+and keeps the built firmware as an artifact of the run. It also regenerates
+the Tandem pump's codec from faketandem and runs the C pump against it.
+
 | Lane | Command | Covers |
 |---|---|---|
 | Core, CGM, YpsoPump (default) | `make -C test/host` | The pod core, the CGM (G6, G7, CareSens Air) and YpsoPump state machines |
 | Medtrum | `make -C test/host medtrum` | The Medtrum patch, its record log, delivery draw and serial helpers |
+| Tandem | `make -C test/host tandem` | The Tandem pump: every generated message against faketandem's Go types, framing, pairing, and faketandem's answers to 27 recorded sessions |
 | Captive portal | `make -C test/host portal` | The portal decision matrix: Apple/Android/Windows probes, `/fwlink`, root and cookie, `/setup`, methods, NULL inputs |
 | Bonds | `make -C test/host bonds` | Which bonds a pump or CGM swap forgets: one half only, each device once, the mark taken off |
 | DNS | `make -C test/host dns` | The DNS answer builder: compression pointer, trailing dot, non-A, truncated query, echoed id |
@@ -631,6 +640,108 @@ CRC and an XChaCha20 frame) and run whole sessions on encrypted and clear-text
 firmware, and a key exchange made the way rockit makes it. Rockit has
 connected to the clear-text firmware (V65); the key exchange has not yet run
 against rockit itself.
+
+## Tandem pump
+
+In the pump page's *Simulate* card, choose *Tandem pump*: the board restarts
+as a Tandem Mobi instead of the pod (one pump at a time, plus the CGM). Like
+every pump here it delivers nothing: its cartridge, history and readings are
+made up.
+
+It follows [faketandem](https://github.com/jwoglom/faketandem), the Go
+emulator, at the commit `tools/tandemgen/gen.sh` names. The messages are
+[pumpX2](https://github.com/jwoglom/pumpX2)'s; the apps it is for are
+controlX2 (pumpX2) and Loop and Trio (TandemKit).
+
+- **Messages are generated, not ported.** faketandem publishes each message's
+  cargo layout, derived from its own Go types and checked against them.
+  `tools/tandemgen/gen.sh` turns that into `tandem_msgs.h`: an id, opcode,
+  characteristic and size for each of pumpX2's 281 message classes, and a
+  struct with a parse and an encode for the 253 whose layout is complete. The
+  rest (the pairing messages, the history stream and a few with nested or
+  variable parts) are built by hand where the pump uses them. After pumpX2 or
+  faketandem changes, move the commit in `gen.sh` and run it again.
+- **Bluetooth:** it advertises as `Tandem Mobi <the last three digits of its
+  serial>` with the pump's service `0xFDFB` and Tandem's manufacturer data,
+  whose last byte says whether the pump is showing its pairing code, and has a
+  Mobi's services: Device Information, `0xFDFB` with its six characteristics,
+  and `0xFDFA`. There is no Bluetooth passkey; if the phone asks to bond, it
+  bonds without one.
+- **Pairing:** the six-digit code is on the pump page. The pump runs EC-JPAKE
+  on it in the five requests a Mobi takes, and both sides then sign with a
+  session key made from the secret and a nonce of the pump's. A phone that has
+  paired reconnects with the last two requests alone, against the secret the
+  pump kept in flash; *Forget the phone's pairing* makes it pair again.
+  As in faketandem, a signed request whose signature is not the session
+  key's is answered with an `ErrorResponse` (`INVALID_AUTHENTICATION_ERROR`)
+  and does nothing. Which code a real pump answers with is unconfirmed, and
+  the three requests faketandem does not count as signed
+  (`SetRuntimeConfigRequest`, `SetConfigurableFeatureRequest`,
+  `JoinFSL3Request`) are not checked. With a
+  wrong code every round is answered until the key confirmation, as on a pump,
+  and then the phone is dropped. The 16-character pairing of older t:slim X2
+  firmware is not there.
+- **Simulated:** basal from the profile, temp rates and their expiry, boluses
+  with progress, cancel and the pump's refusals, suspend and resume, insulin
+  on board, the cartridge and battery running down with their low alerts,
+  alerts and alarms and their dismissal, profiles and their segments,
+  delivery limits, Control-IQ settings and modes, the clock, the history log
+  with the records each of these writes, and a cartridge change with tubing
+  and cannula fills. It answers 122 requests; the ones it has nothing behind
+  (CGM readings, reminders) get the fixed answers faketandem gives.
+- **The panel** sets the pairing code and mode, the cartridge and battery,
+  has the pump raise an alert or an alarm, does the person's part of a
+  cartridge change, and turns on the five-minute basal records a real pump
+  writes (off, as in faketandem's own default, basal writes none).
+  Its JSON API: `GET /tandem`, and `POST /tandem` with
+  `{"command": "tandemPairingCode", "code": "123456"}`,
+  `{"command": "tandemPairingState", "state": 0-3}`, `{"command": "tandemForget"}`,
+  `{"command": "tandemNew"}`, `{"command": "tandemReservoir", "units": 150}`,
+  `{"command": "tandemBattery", "percent": 40}`,
+  `{"command": "tandemBasalCycle", "on": true}`,
+  `{"command": "tandemRaise", "category": 3, "bit": 2}`,
+  `{"command": "tandemCartridgeInsert", "units": 200}` or
+  `{"command": "tandemFillButton", "down": true}`.
+
+Where it parts from faketandem:
+
+- The history log keeps its newest 1,024 records in memory (22 KB, taken
+  only while the board is a Tandem pump; `ESPSIM_TANDEM_HISTORY` in
+  `idf.py menuconfig`): with five-minute basal records on, about three and a
+  half days. An ESP32-C3 keeps 256 (about 21 hours), as it has no PSRAM.
+  Sequence numbers go on counting. The newest 96 are also saved to flash and
+  are what the pump has after a restart. faketandem keeps them all.
+- Insulin on board is not saved: after a restart it starts from nothing.
+- The timed steps of a cartridge change fall due on the pump's once-a-second
+  tick, so each can be up to a second later than faketandem's.
+- Not here: faketandem's HTTP harness, fault injection, scenarios and request
+  log.
+
+**No phone app has paired with it yet.** On an ESP32-C3 board it starts,
+advertises as `Tandem Mobi …`, and takes and drops Bluetooth connections;
+the host tests below pass. On a C3 it leaves about 63 KB free when idle;
+nonstop parallel control-panel requests took that to 29 KB in testing.
+
+The host tests (`make -C test/host tandem`) check every generated message
+against values faketandem's own Go types parsed, the framing against
+faketandem's, pairing against a simulated phone, and replay 28 sessions that
+`tools/tandemgen` recorded from faketandem's emulator on a clock the script
+sets: the C pump has to answer each request byte for byte as faketandem did.
+With Go installed, the same sessions run against faketandem live, and
+faketandem's own EC-JPAKE client pairs with the C pump:
+
+```bash
+tools/tandemgen/gen.sh -check
+```
+
+`tools/tandemgen/gen.sh` alone regenerates the codec and the recorded
+sessions. `FAKETANDEM_DIR=<checkout>` uses a local faketandem instead of
+cloning the pinned commit.
+
+CI runs `gen.sh -check` on every pull request against the pinned commit, and
+once a day against faketandem's newest main (`.github/workflows/faketandem-latest.yml`,
+which can also be run by hand). A failure in the daily run means faketandem
+has changed in a way the C pump does not follow yet.
 
 ## License
 

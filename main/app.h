@@ -7,6 +7,7 @@
 #include "dash.h"
 #include "medtrum.h"
 #include "screen.h"
+#include "tandem.h"
 #include "ypso.h"
 
 /* Which device the board is, as store_load_pump() persists it. One at a time;
@@ -14,10 +15,11 @@
 #define PUMP_POD 0
 #define PUMP_YPSO 1
 #define PUMP_MEDTRUM 2
+#define PUMP_TANDEM 3
 
 /* ble.c: the pump's (pod, YpsoPump or Medtrum base) and the CGM's GATT
  * services and advertising (NimBLE). The pump's services are fixed at boot. */
-void ble_start(uint8_t pump, uint8_t ypso_fw, const char *ypso_name);
+void ble_start(uint8_t pump, uint8_t ypso_fw, const char *name); /* name: the YpsoPump's or the Tandem pump's */
 int32_t ble_passkey(void);    /* the pairing passkey waiting to be typed on the phone, -1 if none */
 void ble_forget_bonds(void);
 /* A device swap: forget every bond of the CGM's half (cgm) or the pump's,
@@ -48,6 +50,34 @@ void ble_medtrum_notify_status(void *ctx, const uint8_t *p, size_t n); /* READ: 
 void ble_medtrum_disconnect(void *ctx);
 void ble_medtrum_advertise(void *ctx, bool on, const uint8_t sn[4]);
 bool ble_medtrum_connected(void);
+
+/* ble.c: the Tandem pump's radio half. What the phone does comes as events,
+ * for the pump's own task to handle. */
+#define TANDEM_EV_CONNECTED 0    /* number: the ATT MTU */
+#define TANDEM_EV_DISCONNECTED 1
+#define TANDEM_EV_MTU 2          /* number: the ATT MTU */
+#define TANDEM_EV_SUBSCRIBE 3    /* chr; number: 1 on, 0 off */
+#define TANDEM_EV_WRITE 4        /* chr, data */
+#define TANDEM_WRITE_MAX 248     /* an ATT write at the largest MTU the board takes */
+typedef struct {
+    uint8_t type;
+    uint8_t chr; /* td_chr_t */
+    uint16_t number;
+    uint16_t len;
+    uint8_t data[TANDEM_WRITE_MAX];
+} tandem_ev_t;
+bool ble_tandem_next_event(tandem_ev_t *ev, uint32_t timeout_ticks);
+void ble_tandem_notify(td_chr_t chr, const uint8_t *p, size_t n);
+void ble_tandem_disconnect(void);
+void ble_tandem_advertise(td_pairing_state_t state, const char *name);
+
+/* tandem_app.c: the simulated Tandem pump. */
+void tandem_app_start(void);
+void tandem_app_advertise(void);
+const tandem_state_t *tandem_app_state(void);
+size_t tandem_app_status_json(char *out, size_t cap);
+void tandem_app_display_status(sim_status_t *s); /* the status screen's lines */
+const char *tandem_app_command(const char *body); /* NULL, or what was wrong */
 
 /* cgm_app.c: the simulated Dexcom G6 or G7. */
 void cgm_app_start(void);
@@ -151,7 +181,9 @@ void store_save_state(void *ctx, const dash_state_t *st);
 bool store_load_wifi(char ssid[33], char password[65]);
 void store_save_wifi(const char *ssid, const char *password);
 bool store_load_cgm(cgm_state_t *st);
-/* Which pump the board is: 0 an Omnipod pod, 1 a YpsoPump, 2 a Medtrum base. */
+bool store_load_tandem(tandem_state_t *st);
+void store_save_tandem(void *ctx, const tandem_state_t *st);
+/* Which pump the board is: 0 an Omnipod pod, 1 a YpsoPump, 2 a Medtrum base, 3 a Tandem pump. */
 uint8_t store_load_pump(void);
 void store_save_pump(uint8_t pump);
 /* Reads what is saved, however long; returns the bytes it held (0: nothing),

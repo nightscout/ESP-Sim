@@ -1,0 +1,7 @@
+# The Tandem pump's pairing is EC-JPAKE, which mbed TLS leaves out unless
+# asked. Selected here, not in sdkconfig.defaults, so that a checkout with an
+# sdkconfig from before the Tandem pump builds too.
+config ESPSIM_TANDEM_PAIRING
+    bool
+    default y
+    select MBEDTLS_ECJPAKE_C

@@ -1,8 +1,8 @@
 idf_component_register(
-    SRCS main.c ble.c cgm_app.c medtrum_app.c ypso_app.c panel.c store.c remote.c
+    SRCS main.c ble.c cgm_app.c medtrum_app.c ypso_app.c tandem_app.c panel.c store.c remote.c
          pages.c settings_app.c pump_app.c captive.c dns.c dns_answer.c bond_half.c display.c screen.c
     INCLUDE_DIRS .
-    PRIV_REQUIRES dashpod cgmsim medtrumpatch ypsosim portalsim bt nvs_flash esp_wifi esp_netif esp_event esp_http_server esp_timer lwip app_update bootloader_support esp_driver_i2c esp_app_format
+    PRIV_REQUIRES dashpod cgmsim medtrumpatch ypsosim tandemsim portalsim bt nvs_flash esp_wifi esp_netif esp_event esp_http_server esp_timer lwip app_update bootloader_support esp_driver_i2c esp_app_format
 )
 
 # The pages, gzipped at build time and served with Content-Encoding: gzip

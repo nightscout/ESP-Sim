@@ -310,8 +310,8 @@ esp_err_t panel_post_ypso(httpd_req_t *req)
         return ESP_OK;
     }
     /* Switching the pump: {"command": "pumpSelect", "pump": 0 (pod) | 1 (YpsoPump)
-     * | 2 (Medtrum base), "podType": 0 | 1, "fw": 0-4, "fresh": true}. The
-     * board restarts. */
+     * | 2 (Medtrum base) | 3 (Tandem pump), "podType": 0 | 1, "fw": 0-4,
+     * "fresh": true}. The board restarts. */
     if (strstr(body, "\"pumpSelect\"")) {
         long pump = -1, fw = -1, pod_type = -1, fresh = 0;
         const char *p;
@@ -325,9 +325,9 @@ esp_err_t panel_post_ypso(httpd_req_t *req)
             pod_type = strtol(strchr(p, ':') + 1, NULL, 10);
         }
         fresh = strstr(body, "\"fresh\":true") != NULL;
-        if (pump != 0 && pump != 1 && pump != 2) {
+        if (pump < PUMP_POD || pump > PUMP_TANDEM) {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                                "pump is 0 (Omnipod pod), 1 (YpsoPump) or 2 (Medtrum base)");
+                                "pump is 0 (Omnipod pod), 1 (YpsoPump), 2 (Medtrum base) or 3 (Tandem pump)");
             return ESP_OK;
         }
         if (pump == 1) {
@@ -348,9 +348,9 @@ esp_err_t panel_post_ypso(httpd_req_t *req)
             st->fw = (uint8_t)fw;
             store_save_ypso(NULL, st);
             free(st);
-        } else if (pump == 2) {
-            /* The Medtrum base: nothing to prepare. medtrum_app_start() loads
-             * the saved base, or makes a fresh one, on the next boot. */
+        } else if (pump == 2 || pump == 3) {
+            /* The Medtrum base and the Tandem pump: nothing to prepare. Each
+             * loads what it saved, or starts new, on the next boot. */
         } else if (pod_type == 0 || pod_type == 1) {
             pod_select_type(pod_type == 1 ? DASH_POD_O5 : DASH_POD_DASH, boot_pump == PUMP_YPSO);
         }
@@ -527,6 +527,41 @@ static esp_err_t post_patch(httpd_req_t *req)
     return send_patch(req);
 }
 
+/* ---- the Tandem pump: GET /tandem, POST /tandem ------------------------------- */
+
+static esp_err_t send_tandem(httpd_req_t *req)
+{
+    if (boot_pump != PUMP_TANDEM) {
+        return httpd_resp_send_404(req);
+    }
+    char json[1024];
+    size_t n = tandem_app_status_json(json, sizeof json);
+    if (n == 0) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, json, (ssize_t)n);
+}
+
+static esp_err_t post_tandem(httpd_req_t *req)
+{
+    if (boot_pump != PUMP_TANDEM) {
+        return httpd_resp_send_404(req);
+    }
+    char body[256];
+    if (read_body(req, body, sizeof body) < 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request body");
+        return ESP_OK;
+    }
+    const char *err = tandem_app_command(body);
+    if (err) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err);
+        return ESP_OK;
+    }
+    return send_tandem(req);
+}
+
 static void restart(void *arg)
 {
     esp_restart();
@@ -629,8 +664,8 @@ void panel_start(dash_pod_t *pod)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 12288; /* room for the larger handlers */
-    /* 17 routes here, 3 remote (log, history, firmware), 6 settings, 3 pump and
-     * 4 captive (the last is the wildcard catch-all): 33, with headroom. */
+    /* 19 routes here, 3 remote (log, history, firmware), 6 settings, 3 pump and
+     * 4 captive (the last is the wildcard catch-all): 35, with headroom. */
     cfg.max_uri_handlers = 40;
     cfg.uri_match_fn = httpd_uri_match_wildcard; /* for the portal's catch-all */
     httpd_handle_t server = NULL;
@@ -651,6 +686,8 @@ void panel_start(dash_pod_t *pod)
         {.uri = "/patch", .method = HTTP_GET, .handler = send_patch},
         {.uri = "/patch", .method = HTTP_POST, .handler = post_patch},
         {.uri = "/patch/log", .method = HTTP_GET, .handler = send_patch_log},
+        {.uri = "/tandem", .method = HTTP_GET, .handler = send_tandem},
+        {.uri = "/tandem", .method = HTTP_POST, .handler = post_tandem},
         {.uri = "/tz", .method = HTTP_GET, .handler = get_tz},
         {.uri = "/tz", .method = HTTP_POST, .handler = post_tz},
     };

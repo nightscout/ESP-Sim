@@ -104,8 +104,10 @@ static const ble_uuid16_t gap_appearance_uuid = BLE_UUID16_INIT(0x2a01);
 
 static QueueHandle_t events;
 static QueueHandle_t medtrum_events;
+static QueueHandle_t tandem_events;
 static bool ypso_mode;
 static bool medtrum_mode;
+static bool tandem_mode;
 static uint8_t ypso_fw_id;
 static char ypso_adv_name[24];
 static int32_t passkey_shown = -1; /* -1: none waiting */
@@ -119,6 +121,8 @@ static volatile uint16_t cgm_conns[AIR_CONNS] = {BLE_HS_CONN_HANDLE_NONE, BLE_HS
 #define cgm_conn (cgm_conns[0])
 static volatile uint16_t medtrum_conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile bool medtrum_status_notify;
+static uint16_t tandem_handle[TD_CHR_COUNT];
+static volatile uint16_t tandem_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t own_addr_type;
 static volatile bool synced;
 
@@ -132,6 +136,9 @@ static char cgm_adv_name[16];
 static uint8_t cgm_adv_addr[6];
 static bool medtrum_adv_on;
 static uint8_t medtrum_adv_sn[4];
+static bool tandem_adv_set; /* the pump has said what to advertise */
+static td_pairing_state_t tandem_adv_state;
+static char tandem_adv_name[24];
 
 static void push(uint8_t type, const uint8_t *data, size_t n)
 {
@@ -272,12 +279,14 @@ static int gap_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gat
         uint16_t appearance = 0;
         return os_mbuf_append(ctxt->om, &appearance, 2) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
-    char name[16];
+    char name[24];
     xSemaphoreTake(adv_mu, portMAX_DELAY);
     if (cgm_slot(conn_handle) >= 0) {
         strcpy(name, cgm_adv_name);
     } else if (ypso_mode) {
         strcpy(name, ypso_adv_name);
+    } else if (tandem_mode) {
+        strcpy(name, tandem_adv_name);
     } else if (medtrum_mode) {
         strcpy(name, "MT");
     } else {
@@ -452,6 +461,130 @@ static const struct ble_gatt_svc_def medtrum_services[] = {
     {0},
 };
 
+/* ---- the Tandem pump's services ---------------------------------------------------
+ *
+ * As a Mobi's, from faketandem's capture of one: Device Information, the
+ * pump's service 0xFDFB with its six characteristics, and 0xFDFA, whose two
+ * characteristics the apps find but do not use. */
+
+static void push_tandem(uint8_t type, uint8_t chr, uint16_t number, const uint8_t *data, size_t n)
+{
+    static tandem_ev_t ev; /* only the Bluetooth host's task sends */
+    ev.type = type;
+    ev.chr = chr;
+    ev.number = number;
+    ev.len = (uint16_t)n;
+    if (n) {
+        memcpy(ev.data, data, n);
+    }
+    if (xQueueSend(tandem_events, &ev, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Tandem event queue full: a packet from the phone was dropped");
+    }
+}
+
+static int tandem_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    td_chr_t chr = (td_chr_t)(intptr_t)arg;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR || !td_chr_writable(chr)) {
+        return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
+    }
+    uint8_t buf[TANDEM_WRITE_MAX];
+    uint16_t len = 0;
+    int rc = flat(ctxt->om, buf, sizeof buf, &len);
+    if (rc != 0 || conn_handle != tandem_conn) {
+        return rc;
+    }
+    push_tandem(TANDEM_EV_WRITE, (uint8_t)chr, 0, buf, len);
+    return 0;
+}
+
+/* Device Information, as a Mobi answers: its model is "X2" all the same, and
+ * its serial number string is the end of its name. */
+static int tandem_dis_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
+        return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
+    }
+    char serial[24];
+    const char *text = arg;
+    if (!text) {
+        xSemaphoreTake(adv_mu, portMAX_DELAY);
+        size_t n = strlen(tandem_adv_name);
+        strcpy(serial, n > 9 ? tandem_adv_name + 9 : tandem_adv_name);
+        xSemaphoreGive(adv_mu);
+        text = serial;
+    }
+    return os_mbuf_append(ctxt->om, text, strlen(text)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int tandem_unused_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt,
+                                void *arg)
+{
+    return ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR ? 0 : BLE_ATT_ERR_REQ_NOT_SUPPORTED;
+}
+
+static const ble_uuid16_t tandem_svc_uuid = BLE_UUID16_INIT(TD_SERVICE_UUID16);
+static const ble_uuid16_t tandem_fdfa_uuid = BLE_UUID16_INIT(0xfdfa);
+static const ble_uuid16_t dis_svc_uuid = BLE_UUID16_INIT(0x180a);
+static const ble_uuid16_t dis_manufacturer_uuid = BLE_UUID16_INIT(0x2a29);
+static const ble_uuid16_t dis_model_uuid = BLE_UUID16_INIT(0x2a24);
+static const ble_uuid16_t dis_serial_uuid = BLE_UUID16_INIT(0x2a25);
+static const ble_uuid16_t dis_software_uuid = BLE_UUID16_INIT(0x2a28);
+static ble_uuid128_t tandem_chr_uuid[TD_CHR_COUNT], tandem_ffe7_uuid, tandem_ffe8_uuid;
+static uint16_t tandem_ffe8_handle;
+static struct ble_gatt_chr_def tandem_chrs[TD_CHR_COUNT + 1];
+static struct ble_gatt_svc_def tandem_svcs[4];
+
+static void tandem_build(void)
+{
+    /* In the order a pump lists them: by UUID. */
+    static const td_chr_t order[TD_CHR_COUNT] = {TD_CHR_CURRENT_STATUS, TD_CHR_QUALIFYING_EVENTS, TD_CHR_HISTORY_LOG,
+                                                 TD_CHR_AUTHORIZATION,  TD_CHR_CONTROL,           TD_CHR_CONTROL_STREAM};
+    for (int i = 0; i < TD_CHR_COUNT; i++) {
+        td_chr_t c = order[i];
+        tandem_chr_uuid[c].u.type = BLE_UUID_TYPE_128;
+        ypso_uuid_le(td_chr_uuid(c), tandem_chr_uuid[c].value);
+        tandem_chrs[i] = (struct ble_gatt_chr_def){
+            .uuid = &tandem_chr_uuid[c].u,
+            .access_cb = tandem_access,
+            .arg = (void *)(intptr_t)c,
+            .flags = td_chr_writable(c) ? BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_NOTIFY
+                                        : BLE_GATT_CHR_F_NOTIFY,
+            .val_handle = &tandem_handle[c],
+        };
+    }
+    tandem_ffe7_uuid.u.type = tandem_ffe8_uuid.u.type = BLE_UUID_TYPE_128;
+    ypso_uuid_le("7b83ffe7-9f77-4e5c-8064-aae2c24838b9", tandem_ffe7_uuid.value);
+    ypso_uuid_le("7b83ffe8-9f77-4e5c-8064-aae2c24838b9", tandem_ffe8_uuid.value);
+    static const struct ble_gatt_chr_def dis_chrs[] = {
+        {.uuid = &dis_manufacturer_uuid.u, .access_cb = tandem_dis_access, .arg = "Tandem Diabetes Care",
+         .flags = BLE_GATT_CHR_F_READ},
+        {.uuid = &dis_model_uuid.u, .access_cb = tandem_dis_access, .arg = "X2", .flags = BLE_GATT_CHR_F_READ},
+        {.uuid = &dis_serial_uuid.u, .access_cb = tandem_dis_access, .arg = NULL, .flags = BLE_GATT_CHR_F_READ},
+        {.uuid = &dis_software_uuid.u, .access_cb = tandem_dis_access, .arg = "3553172181",
+         .flags = BLE_GATT_CHR_F_READ},
+        {0},
+    };
+    static struct ble_gatt_chr_def fdfa_chrs[3];
+    fdfa_chrs[0] = (struct ble_gatt_chr_def){
+        .uuid = &tandem_ffe8_uuid.u,
+        .access_cb = tandem_unused_access,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+        .val_handle = &tandem_ffe8_handle,
+    };
+    fdfa_chrs[1] = (struct ble_gatt_chr_def){
+        .uuid = &tandem_ffe7_uuid.u,
+        .access_cb = tandem_unused_access,
+        .flags = BLE_GATT_CHR_F_WRITE,
+    };
+    tandem_svcs[0] = (struct ble_gatt_svc_def){
+        .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &dis_svc_uuid.u, .characteristics = dis_chrs};
+    tandem_svcs[1] = (struct ble_gatt_svc_def){
+        .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &tandem_svc_uuid.u, .characteristics = tandem_chrs};
+    tandem_svcs[2] = (struct ble_gatt_svc_def){
+        .type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &tandem_fdfa_uuid.u, .characteristics = fdfa_chrs};
+}
+
 static const struct ble_gatt_svc_def cgm_services[] = {
     {
         /* The apps subscribe with setNotifyValue: they take notifications
@@ -521,6 +654,7 @@ static const struct ble_gatt_svc_def air_services[] = {
 static int pod_gap_event(struct ble_gap_event *event, void *arg);
 static int cgm_gap_event(struct ble_gap_event *event, void *arg);
 static int medtrum_gap_event(struct ble_gap_event *event, void *arg);
+static int tandem_gap_event(struct ble_gap_event *event, void *arg);
 
 /* (Re)starts an advertising set with these fields, from addr (NULL: public). */
 static void adv_start(uint8_t instance, const struct ble_hs_adv_fields *fields, const struct ble_hs_adv_fields *rsp,
@@ -706,6 +840,42 @@ static void medtrum_advertise_now(void)
     rsp.name_len = 2;
     rsp.name_is_complete = 1;
     adv_start(POD_INSTANCE, &fields, &rsp, NULL, medtrum_gap_event);
+}
+
+/* The Tandem pump, as one advertises: its service, a transmit power, and its
+ * manufacturer data (Tandem's company id 0x059d), whose last byte says
+ * whether it is showing a pairing code; its name is in the scan response.
+ * It takes the pod's advertising instance, as every pump does. */
+static void tandem_advertise_now(void)
+{
+    if (!synced || tandem_conn != BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    xSemaphoreTake(adv_mu, portMAX_DELAY);
+    bool set = tandem_adv_set;
+    td_pairing_state_t state = tandem_adv_state;
+    char name[24];
+    strcpy(name, tandem_adv_name);
+    xSemaphoreGive(adv_mu);
+    if (!set) {
+        return;
+    }
+    uint8_t mfg[5] = {0x9d, 0x05};
+    td_manufacturer_data(state, mfg + 2);
+    struct ble_hs_adv_fields fields = {0};
+    fields.flags = (state == TD_NOT_DISCOVERABLE ? 0 : BLE_HS_ADV_F_DISC_GEN) | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids16 = &tandem_svc_uuid;
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 0;
+    fields.tx_pwr_lvl_is_present = 1;
+    fields.tx_pwr_lvl = 4;
+    fields.mfg_data = mfg;
+    fields.mfg_data_len = sizeof mfg;
+    struct ble_hs_adv_fields rsp = {0};
+    rsp.name = (const uint8_t *)name;
+    rsp.name_len = (uint8_t)strlen(name);
+    rsp.name_is_complete = 1;
+    adv_start(POD_INSTANCE, &fields, &rsp, NULL, tandem_gap_event);
 }
 
 /* ---- connections -------------------------------------------------------------- */
@@ -1223,6 +1393,56 @@ static void restore_cgm_irks(void)
     }
 }
 
+static int tandem_gap_event(struct ble_gap_event *event, void *arg)
+{
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            tandem_conn = event->connect.conn_handle;
+            security_for(true);
+            ESP_LOGI(TAG, "phone connected to the Tandem pump");
+            push_tandem(TANDEM_EV_CONNECTED, 0, ble_att_mtu(tandem_conn), NULL, 0);
+        } else {
+            tandem_advertise_now();
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "phone disconnected from the Tandem pump (reason 0x%x)", event->disconnect.reason);
+        tandem_conn = BLE_HS_CONN_HANDLE_NONE;
+        push_tandem(TANDEM_EV_DISCONNECTED, 0, 0, NULL, 0);
+        tandem_advertise_now();
+        break;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        if (tandem_conn == BLE_HS_CONN_HANDLE_NONE) {
+            tandem_advertise_now();
+        }
+        break;
+    case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "Tandem link MTU %u", event->mtu.value);
+        push_tandem(TANDEM_EV_MTU, 0, event->mtu.value, NULL, 0);
+        break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        for (int c = 0; c < TD_CHR_COUNT; c++) {
+            if (event->subscribe.attr_handle == tandem_handle[c]) {
+                push_tandem(TANDEM_EV_SUBSCRIBE, (uint8_t)c, event->subscribe.cur_notify || event->subscribe.cur_indicate,
+                            NULL, 0);
+            }
+        }
+        break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        /* A phone that forgot its bond: forget ours and pair again. */
+        struct ble_gap_conn_desc d;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &d) == 0) {
+            ble_store_util_delete_peer(&d.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+    default:
+        break;
+    }
+    return 0;
+}
+
 static void on_sync(void)
 {
     /* The bond store split (split_read). Here, not at init: the host's
@@ -1241,6 +1461,8 @@ static void on_sync(void)
     synced = true;
     if (medtrum_mode) {
         medtrum_advertise_now();
+    } else if (tandem_mode) {
+        tandem_advertise_now();
     } else {
         pod_advertise_now();
     }
@@ -1298,9 +1520,13 @@ void ble_start(uint8_t pump_mode, uint8_t fw, const char *ypso_name)
     adv_mu = xSemaphoreCreateMutex();
     ypso_mode = pump_mode == PUMP_YPSO;
     medtrum_mode = pump_mode == PUMP_MEDTRUM;
+    tandem_mode = pump_mode == PUMP_TANDEM;
     ypso_fw_id = fw;
     if (ypso_name) {
-        strncpy(ypso_adv_name, ypso_name, sizeof ypso_adv_name - 1);
+        strncpy(tandem_mode ? tandem_adv_name : ypso_adv_name, ypso_name, sizeof ypso_adv_name - 1);
+    }
+    if (tandem_mode) {
+        tandem_events = xQueueCreate(16, sizeof(tandem_ev_t));
     }
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = on_sync;
@@ -1321,6 +1547,9 @@ void ble_start(uint8_t pump_mode, uint8_t fw, const char *ypso_name)
         pump = yg->svcs;
     } else if (medtrum_mode) {
         pump = medtrum_services;
+    } else if (tandem_mode) {
+        tandem_build();
+        pump = tandem_svcs;
     }
     const struct ble_gatt_svc_def *all[] = {gap_services, pump, cgm_services, air_services};
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
@@ -1535,6 +1764,36 @@ void ble_air_forget(void *ctx, const air_peer_t *peer)
     int rc = ble_store_util_delete_peer(&a);
     store_ns_force = -1;
     ESP_LOGI(TAG, "CareSens Air: keys for ..%02X forgotten (%d)", peer->val[0], rc);
+}
+
+/* ---- the Tandem pump: the radio half of tandem_io_t ------------------------------- */
+
+bool ble_tandem_next_event(tandem_ev_t *ev, uint32_t timeout_ticks)
+{
+    return xQueueReceive(tandem_events, ev, timeout_ticks) == pdTRUE;
+}
+
+void ble_tandem_notify(td_chr_t chr, const uint8_t *p, size_t n)
+{
+    notify(tandem_conn, tandem_handle[chr], p, n);
+}
+
+void ble_tandem_disconnect(void)
+{
+    uint16_t c = tandem_conn;
+    if (c != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(c, BLE_ERR_REM_USER_CONN_TERM);
+    }
+}
+
+void ble_tandem_advertise(td_pairing_state_t state, const char *name)
+{
+    xSemaphoreTake(adv_mu, portMAX_DELAY);
+    tandem_adv_set = true;
+    tandem_adv_state = state;
+    strncpy(tandem_adv_name, name, sizeof tandem_adv_name - 1);
+    xSemaphoreGive(adv_mu);
+    tandem_advertise_now();
 }
 
 /* ---- the Medtrum base: the radio half of medtrum_io_t --------------------------- */

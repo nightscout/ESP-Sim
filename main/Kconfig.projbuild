@@ -23,6 +23,20 @@ config ESPSIM_AP_PASSWORD
         (WPA2). The same on every board built with it, and in the README:
         it keeps strangers from joining by accident, it is not a secret.
 
+config ESPSIM_TANDEM_HISTORY
+    int "Tandem pump: history records kept in memory"
+    range 96 4000
+    default 256 if IDF_TARGET_ESP32C3
+    default 1024
+    help
+        How many of its newest history log records the simulated Tandem
+        pump can still send, 22 bytes of memory each, taken only while
+        the board is a Tandem pump. With five-minute basal records on, a
+        day writes some 300. The newest 96 are also saved to flash, and
+        are what the pump has after a restart. An ESP32-C3 has no PSRAM
+        and keeps 256 (about 21 hours of basal records): 1,024 would
+        leave it under 10 KB of heap.
+
 choice ESPSIM_MEDTRUM_MODEL
     prompt "Default Medtrum model"
     default ESPSIM_MEDTRUM_200

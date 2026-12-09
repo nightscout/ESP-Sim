@@ -250,6 +250,25 @@ void store_save_medtrum_log(const medtrum_saved_log_t *l)
     }
 }
 
+/* The Tandem pump: its identity, its pairing and what it has delivered. A
+ * save of another size or version is another firmware's: the pump starts new. */
+bool store_load_tandem(tandem_state_t *st)
+{
+    size_t len = sizeof *st;
+    return nvs_get_blob(nvs, "tandem", st, &len) == ESP_OK && len == sizeof *st && tandem_state_valid(st);
+}
+
+void store_save_tandem(void *ctx, const tandem_state_t *st)
+{
+    esp_err_t err = nvs_set_blob(nvs, "tandem", st, sizeof *st);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "could not save the Tandem pump's state: %s", esp_err_to_name(err));
+    }
+}
+
 /* The YpsoPump lets phones in without its password unless told not to. */
 bool store_load_ypso_open(void)
 {

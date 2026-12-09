@@ -248,6 +248,12 @@ void app_main(void)
                      (unsigned)ypso_app_state()->serial);
         }
         ble_start(PUMP_YPSO, ypso_app_state()->fw, name);
+    } else if (pump == PUMP_TANDEM) {
+        tandem_app_start();
+        char name[24];
+        tandem_name(tandem_app_state(), name);
+        ble_start(PUMP_TANDEM, 0, name);
+        tandem_app_advertise();
     } else {
         ble_start(pump, 0, NULL); /* the pod, or the Medtrum base */
     }

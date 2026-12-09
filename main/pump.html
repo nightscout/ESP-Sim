@@ -55,7 +55,7 @@
   .toast.show { opacity:1; }
   .toast.bad { background:var(--bad); color:#fff; }
   [hidden] { display:none !important; }
-  #podPanel, #ypsoPanel, #medtrumPanel { display:grid; gap:16px; }
+  #podPanel, #ypsoPanel, #medtrumPanel, #tandemPanel { display:grid; gap:16px; }
   footer { max-width:760px; margin:0 auto; padding:4px 16px 24px; color:var(--mut); font-size:12px; }
   .sn { display:flex; gap:16px; align-items:flex-start; }
   .sn-main { flex:1; min-width:0; }
@@ -83,6 +83,7 @@
       <button type="button" data-pump="pod-o5">Omnipod 5</button>
       <button type="button" data-pump="ypso">YpsoPump</button>
       <button type="button" data-pump="medtrum">Medtrum patch</button>
+      <button type="button" data-pump="tandem">Tandem pump</button>
     </div>
     <div id="fwBox" hidden>
       <div class="row" style="margin-top:12px">
@@ -322,6 +323,130 @@
   <div class="muted" id="mmsg" role="status" aria-live="polite"></div>
 
   </div>
+  <div id="tandemPanel" hidden>
+<header>
+  <h1 id="ttitle">Tandem pump</h1>
+  <span class="meta" id="tname"></span>
+  <span class="chip" id="tlink" role="status">—</span>
+</header>
+
+  <section class="card" aria-labelledby="th-status">
+    <h2 id="th-status">Pump</h2>
+    <div class="big">
+      <span class="val" id="treservoir">—</span>
+      <span class="unit">U in the cartridge</span>
+      <span class="chip" id="tstate">—</span>
+    </div>
+    <dl>
+      <dt>Basal</dt><dd id="tbasal">—</dd>
+      <dt>Temp rate</dt><dd id="ttemp">—</dd>
+      <dt>Bolus</dt><dd id="tbolus">—</dd>
+      <dt>Insulin on board</dt><dd id="tiob">—</dd>
+      <dt>Control-IQ</dt><dd id="tciq">—</dd>
+      <dt>Battery</dt><dd id="tbattery">—</dd>
+      <dt>Showing</dt><dd id="talerts">—</dd>
+      <dt>History</dt><dd id="thistory">—</dd>
+    </dl>
+  </section>
+
+  <section class="card" aria-labelledby="th-pair">
+    <h2 id="th-pair">Pairing</h2>
+    <div class="big">
+      <span class="val" id="tcode">—</span>
+      <span class="unit">pairing code</span>
+      <span class="chip" id="tpaired">—</span>
+    </div>
+    <dl>
+      <dt>Name</dt><dd id="tnameFull">—</dd>
+      <dt>Serial</dt><dd id="tserial">—</dd>
+      <dt>Phone</dt><dd id="tphone">—</dd>
+      <dt>Advertising</dt><dd id="tadv">—</dd>
+      <dt>API version</dt><dd id="tapi">—</dd>
+      <dt>Time since reset</dt><dd id="tsince">—</dd>
+    </dl>
+    <div class="muted" style="margin-top:8px">In the app, add a Tandem Mobi and type the pairing code when it asks. The pump is found by its name; a phone that has paired reconnects without the code.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-code">
+    <h2 id="th-code">Pairing code</h2>
+    <div class="row">
+      <div><label for="tcodeIn">Six digits</label><input id="tcodeIn" maxlength="6" inputmode="numeric" autocomplete="off" placeholder="123456"></div>
+      <div style="flex:0"><button class="primary" id="tcodeSet">Set code</button></div>
+    </div>
+    <div class="muted" style="margin-top:8px">Changing the code drops the phone. A phone that already paired keeps its pairing: forget it below to make it pair again with the new code.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-state">
+    <h2 id="th-state">Pairing mode</h2>
+    <div class="row">
+      <div><label for="tstateIn">What the pump advertises</label><select id="tstateIn">
+        <option value="2">Showing its pairing code (a new phone can pair)</option>
+        <option value="3">Pairing, second step</option>
+        <option value="1">Discoverable, no code showing</option>
+        <option value="0">Not discoverable (takes no connection)</option>
+      </select></div>
+      <div style="flex:0"><button class="primary" id="tstateSet">Set mode</button></div>
+    </div>
+    <div class="muted" style="margin-top:8px">A real pump shows its code only while its pairing screen is open. Not discoverable drops the phone and refuses every connection, to test how the app waits.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-body">
+    <h2 id="th-body">Cartridge and battery</h2>
+    <div class="row">
+      <div><label for="tresIn">Units in the cartridge (0–300)</label><input type="number" id="tresIn" min="0" max="300" step="0.5"></div>
+      <div style="flex:0"><button class="primary" id="tresSet">Set</button></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <div><label for="tbatIn">Battery (0–100 %)</label><input type="number" id="tbatIn" min="0" max="100" step="1"></div>
+      <div style="flex:0"><button class="primary" id="tbatSet">Set</button></div>
+    </div>
+    <div class="muted" style="margin-top:8px">Delivery draws the cartridge down and the battery drains by itself. The pump raises its low insulin and low power alerts as they pass their thresholds.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-raise">
+    <h2 id="th-raise">Alerts and alarms</h2>
+    <div class="row">
+      <div><label for="traiseIn">Have the pump show</label><select id="traiseIn">
+        <option value="2,0">Low insulin alert</option>
+        <option value="2,2">Low power alert</option>
+        <option value="3,2">Occlusion alarm</option>
+        <option value="3,18">Resume pump alarm</option>
+        <option value="5,0">Malfunction</option>
+      </select></div>
+      <div style="flex:0"><button class="primary" id="traise">Raise</button></div>
+    </div>
+    <div class="muted" style="margin-top:8px">The phone is told at once, and the app dismisses what it can. The simulated pump keeps delivering through an alarm it is only made to show: suspend it from the app to see a stopped pump.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-cart">
+    <h2 id="th-cart">Cartridge change</h2>
+    <dl><dt>Procedure</dt><dd id="tworkflow">—</dd></dl>
+    <div class="row" style="margin-top:12px">
+      <div><label for="tcartIn">The new cartridge holds (U)</label><input type="number" id="tcartIn" min="1" max="300" step="1" value="200"></div>
+      <div style="flex:0"><button id="tcartSet">Put it in</button></div>
+    </div>
+    <div class="actions"><button id="tfill">Hold the fill button</button></div>
+    <div class="muted" style="margin-top:8px">The app starts each step, and these are the person's part: putting the cartridge in once the pump is ready, and holding the pump's button while the tubing fills. Without a cartridge put in here, the pump finds the one it had.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-cycle">
+    <h2 id="th-cycle">Basal history</h2>
+    <label><input type="checkbox" id="tcycle"> Write a basal delivery record every five minutes</label>
+    <div class="muted" style="margin-top:8px">As a real pump does. Off, as in faketandem's default pump, basal is delivered second by second and writes no records. Loop and Trio's Tandem driver reads these records to account for basal.</div>
+  </section>
+
+  <section class="card" aria-labelledby="th-forget">
+    <h2 id="th-forget">Forget and start over</h2>
+    <div class="actions" style="margin-top:0">
+      <button id="tforget">Forget the phone's pairing</button>
+      <button class="danger" id="tnew">Forget this pump and start a new one</button>
+    </div>
+    <div class="muted" style="margin-top:8px">Forgetting the pairing keeps the pump: the phone is dropped and has to pair again with the code. A new pump has another serial, name and code.</div>
+  </section>
+
+  <div class="muted" id="tmsg" role="status" aria-live="polite"></div>
+
+  </div>
   <div id="ypsoPanel" hidden>
 <header>
   <h1 id="ypTitle">YpsoPump</h1>
@@ -403,7 +528,8 @@
     const BODY = {
       'pod-dash': {command:'pumpSelect', pump:0, podType:0},
       'pod-o5': {command:'pumpSelect', pump:0, podType:1},
-      'medtrum': {command:'pumpSelect', pump:2}
+      'medtrum': {command:'pumpSelect', pump:2},
+      'tandem': {command:'pumpSelect', pump:3}
     };
     /* The firmware and "as a new YpsoPump" take effect here, or on the YpsoPump
      * button above. A new pump asks for a second tap: it forgets the old one. */
@@ -436,6 +562,7 @@
       let p = 'pod-o5';
       if (s.pump === 1) p = 'ypso';
       else if (s.pump === 2) p = 'medtrum';
+      else if (s.pump === 3) p = 'tandem';
       else if (s.pump === 0) {
         try {
           const pod = await (await fetch('/status')).json();
@@ -453,6 +580,7 @@
       $('podPanel').hidden = !(p === 'pod-dash' || p === 'pod-o5');
       $('ypsoPanel').hidden = p !== 'ypso';
       $('medtrumPanel').hidden = p !== 'medtrum';
+      $('tandemPanel').hidden = p !== 'tandem';
     }
     select();
   })();
@@ -984,6 +1112,90 @@ setInterval(refreshHistory, 3000);
   }
   async function refreshYpso(){ if($('ypsoPanel').hidden) return; try { show(await (await fetch('/ypso')).json()); } catch(e){} }
   refreshYpso(); setInterval(refreshYpso, 1500);
+})();
+</script>
+<script>
+(function(){
+const $ = id=>document.getElementById('t'+id);
+const ADVERTISING = ['not discoverable','discoverable, no code showing','showing its pairing code','pairing, second step'];
+const CATEGORY = ['','reminder','alert','alarm','CGM alert','malfunction'];
+const NAMED = {'2,0':'low insulin alert','2,2':'low power alert','3,2':'occlusion alarm','3,18':'resume pump alarm','3,23':'resume pump alarm'};
+const WORKFLOW = ['none under way','changing the cartridge','filling the tubing'];
+let edited = {}, last = {};
+['codeIn','stateIn','resIn','batIn'].forEach(id=>$(id).oninput=()=>edited[id]=true);
+const u = (v, d)=>(+v).toFixed(d == null ? 2 : d);
+
+function say(t){ $('msg').textContent=t; if(t) setTimeout(()=>{ if($('msg').textContent===t) $('msg').textContent=''; }, 5000); }
+
+/* Ask on the page itself, not with confirm(): the first tap arms the button
+ * and says what it will do; a second within 5 s goes ahead. */
+function sure(b, q){
+  if(b.dataset.armed){ clearTimeout(+b.dataset.armed); delete b.dataset.armed; b.textContent = b.dataset.label; return true; }
+  b.dataset.label = b.textContent; b.textContent = 'Tap again to confirm';
+  b.dataset.armed = setTimeout(()=>{ delete b.dataset.armed; b.textContent = b.dataset.label; }, 5000);
+  say(q); return false;
+}
+
+async function send(body, done){
+  try {
+    const r = await fetch('/tandem',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const t = await r.text();
+    if(!r.ok) throw new Error(t.trim());
+    show(JSON.parse(t)); say(done);
+  } catch(e){ say('Failed — '+e.message); }
+}
+
+function chip(el, text, cls){ el.textContent=text; el.className='chip '+(cls||''); }
+function span(s){ const h=Math.floor(s/3600), m=Math.floor(s%3600/60); return (h ? h+' h ' : '')+m+' min '+(s%60)+' s'; }
+
+function show(p){
+  last = p;
+  $('reservoir').textContent = u(p.reservoir, 1);
+  chip($('state'), p.suspended ? 'suspended' : 'delivering', p.suspended ? 'warn' : 'ok');
+  $('basal').textContent = u(p.rate, 3)+' U/h now, '+u(p.profileRate, 3)+' U/h in the profile';
+  $('temp').textContent = p.tempActive ? p.tempPercent+' %, '+Math.ceil(p.tempLeft/60)+' min left' : 'none';
+  $('bolus').textContent = p.bolusActive ? u(p.bolusDelivered)+' of '+u(p.bolusTotal)+' U' : 'none';
+  $('iob').textContent = u(p.iob)+' U';
+  $('ciq').textContent = p.controlIq ? 'on' : 'off';
+  $('battery').textContent = p.battery+' %';
+  $('alerts').textContent = p.alerts.length ? p.alerts.map(a=>NAMED[a.category+','+a.bit] || (CATEGORY[a.category]+' '+a.bit)).join(', ') : 'nothing';
+  $('history').textContent = p.historyRecords+' records written, the newest '+p.historyKept+' kept';
+  $('workflow').textContent = (WORKFLOW[p.workflow] || p.workflow) + (p.workflow === 1 ? (p.cartridgeLoaded ? ': the new cartridge is in' : p.cartridgeReady ? ': ready for the cartridge' : ': not ready yet') : '');
+  $('fill').textContent = p.fillButtonDown ? 'Let go of the fill button' : 'Hold the fill button';
+  if(!edited.resIn && document.activeElement!==$('resIn')) $('resIn').value = u(p.reservoir, 1);
+  if(!edited.batIn && document.activeElement!==$('batIn')) $('batIn').value = p.battery;
+  if(document.activeElement!==$('cycle')) $('cycle').checked = !!p.basalCycle;
+  $('name').textContent = p.name;
+  $('nameFull').textContent = p.name;
+  $('serial').textContent = p.serial;
+  $('code').textContent = p.pairingCode;
+  chip($('paired'), p.paired ? 'a phone has paired' : 'not paired', p.paired ? 'ok' : 'warn');
+  chip($('link'), p.connected ? 'connected' : 'not connected', p.connected ? 'ok' : '');
+  $('phone').textContent = !p.connected ? 'not connected' : p.session ? 'connected, paired on this connection' : 'connected, not yet paired on this connection';
+  $('adv').textContent = ADVERTISING[p.pairingState] || p.pairingState;
+  $('api').textContent = p.apiVersion;
+  $('since').textContent = span(p.timeSinceReset);
+  if(!edited.codeIn && document.activeElement!==$('codeIn')) $('codeIn').value = p.pairingCode;
+  if(!edited.stateIn && document.activeElement!==$('stateIn')) $('stateIn').value = String(p.pairingState);
+}
+
+$('codeSet').onclick = ()=>{
+  const code = $('codeIn').value.trim();
+  if(!/^[0-9]{6}$/.test(code)){ say('The pairing code is six digits.'); return; }
+  edited.codeIn = false; send({command:'tandemPairingCode', code}, 'Pairing code set');
+};
+$('stateSet').onclick = ()=>{ edited.stateIn = false; send({command:'tandemPairingState', state:+$('stateIn').value}, 'Pairing mode set'); };
+$('resSet').onclick = ()=>{ edited.resIn = false; send({command:'tandemReservoir', units:+$('resIn').value}, 'Cartridge set'); };
+$('batSet').onclick = ()=>{ edited.batIn = false; send({command:'tandemBattery', percent:+$('batIn').value}, 'Battery set'); };
+$('raise').onclick = ()=>{ const [category, bit] = $('raiseIn').value.split(',').map(Number); send({command:'tandemRaise', category, bit, fault: category === 5 ? 1 : 0}, 'Raised'); };
+$('cartSet').onclick = ()=>send({command:'tandemCartridgeInsert', units:+$('cartIn').value}, 'The cartridge is in');
+$('fill').onclick = ()=>send({command:'tandemFillButton', down:!last.fillButtonDown}, last.fillButtonDown ? 'Button let go' : 'Button held');
+$('cycle').onchange = ()=>send({command:'tandemBasalCycle', on:$('cycle').checked}, $('cycle').checked ? 'Basal records on' : 'Basal records off');
+$('forget').onclick = e=>{ if(sure(e.currentTarget, 'Forget the pairing? The phone is dropped and has to pair again with the code.')) send({command:'tandemForget'}, 'Pairing forgotten'); };
+$('new').onclick = e=>{ if(sure(e.currentTarget, 'Forget this pump? The phone will need to pair with a new one.')) send({command:'tandemNew'}, 'A new pump'); };
+
+async function refresh(){ if(document.getElementById('tandemPanel').hidden) return; try { show(await (await fetch('/tandem')).json()); } catch(e){} }
+refresh(); setInterval(refresh, 1000);
 })();
 </script>
 </body>

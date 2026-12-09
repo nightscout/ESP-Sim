@@ -1,0 +1,60 @@
+# Runs the Tandem conformance test against faketandem's newest main, where
+# ci.yml runs it against the faketandem commit tools/tandemgen/gen.sh pins.
+# A failure here means faketandem has changed in a way the C pump does not
+# follow yet: the pin can only move once this passes.
+name: Tandem against faketandem main
+
+on:
+  schedule:
+    - cron: '17 11 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/faketandem-latest.yml
+
+concurrency:
+  group: faketandem-latest-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IDF_VERSION: v5.5.6
+
+jobs:
+  check:
+    name: Tandem pump against faketandem main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: mbedTLS, from ESP-IDF's copy
+        run: |
+          git clone -q --depth 1 --branch "$IDF_VERSION" https://github.com/espressif/esp-idf "$RUNNER_TEMP/esp-idf"
+          git -C "$RUNNER_TEMP/esp-idf" submodule update -q --init --depth 1 --recursive components/mbedtls/mbedtls
+          echo "IDF_PATH=$RUNNER_TEMP/esp-idf" >> "$GITHUB_ENV"
+      - name: faketandem main
+        run: |
+          git clone -q https://github.com/jwoglom/faketandem "$RUNNER_TEMP/faketandem"
+          echo "FAKETANDEM_DIR=$RUNNER_TEMP/faketandem" >> "$GITHUB_ENV"
+          echo "faketandem $(git -C "$RUNNER_TEMP/faketandem" rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+      # faketandem's own client pairs with the C pump, and both pumps answer
+      # every recorded session alike.
+      - name: The C pump answers as faketandem does
+        run: tools/tandemgen/gen.sh -check
+      # What moving the pin would change in the codec and the recorded
+      # sessions. A difference here alone is not a failure of the C pump.
+      - name: What the generated files would become
+        if: always()
+        run: |
+          tools/tandemgen/gen.sh
+          if git diff --quiet -- components/tandemsim test/host; then
+            echo "The generated files are the same at faketandem main." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Regenerating at faketandem main changes:" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            git diff --stat -- components/tandemsim test/host >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Regenerating at faketandem main changes the generated files; see the summary."
+          fi

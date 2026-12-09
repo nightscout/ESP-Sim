@@ -1,0 +1,106 @@
+# Builds the firmware and runs the host tests on every pull request and on main.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The ESP-IDF the README names. The firmware builds in Espressif's image of
+  # it; the host tests take mbedTLS from the same tag.
+  IDF_VERSION: v5.5.6
+
+jobs:
+  firmware:
+    name: Firmware (${{ matrix.chip }})
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: ESP32-S3
+            target: esp32s3
+            dir: build
+          - chip: ESP32-C3
+            target: esp32c3
+            dir: build-c3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh"
+          idf.py -B ${{ matrix.dir }} -D SDKCONFIG=${{ matrix.dir }}/sdkconfig set-target ${{ matrix.target }}
+          idf.py -B ${{ matrix.dir }} -D SDKCONFIG=${{ matrix.dir }}/sdkconfig build
+      - name: Size
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py -B ${{ matrix.dir }} -D SDKCONFIG=${{ matrix.dir }}/sdkconfig size
+      # What /ota takes, and what a USB flash of a new board needs with it.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.target }}
+          path: |
+            ${{ matrix.dir }}/esp_sim_dash.bin
+            ${{ matrix.dir }}/bootloader/bootloader.bin
+            ${{ matrix.dir }}/partition_table/partition-table.bin
+            ${{ matrix.dir }}/ota_data_initial.bin
+            ${{ matrix.dir }}/flash_args
+
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: mbedTLS, from ESP-IDF's copy
+        run: |
+          git clone -q --depth 1 --branch "$IDF_VERSION" https://github.com/espressif/esp-idf "$RUNNER_TEMP/esp-idf"
+          git -C "$RUNNER_TEMP/esp-idf" submodule update -q --init --depth 1 --recursive components/mbedtls/mbedtls
+          echo "IDF_PATH=$RUNNER_TEMP/esp-idf" >> "$GITHUB_ENV"
+      - name: Pod, CGM and YpsoPump
+        run: make -C test/host
+      - name: Medtrum
+        run: make -C test/host medtrum
+      - name: Tandem
+        run: make -C test/host tandem
+      - name: Captive portal
+        run: make -C test/host portal
+      - name: DNS
+        run: make -C test/host dns
+      - name: Bonds
+        run: make -C test/host bonds
+      - name: Status screen
+        run: make -C test/host screen
+
+  tandem-against-faketandem:
+    name: Tandem pump against faketandem
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: mbedTLS, from ESP-IDF's copy
+        run: |
+          git clone -q --depth 1 --branch "$IDF_VERSION" https://github.com/espressif/esp-idf "$RUNNER_TEMP/esp-idf"
+          git -C "$RUNNER_TEMP/esp-idf" submodule update -q --init --depth 1 --recursive components/mbedtls/mbedtls
+          echo "IDF_PATH=$RUNNER_TEMP/esp-idf" >> "$GITHUB_ENV"
+      # The codec and the recorded sessions are generated from the faketandem
+      # commit gen.sh names: what is checked in has to be what that gives.
+      - name: The generated files are current
+        run: |
+          tools/tandemgen/gen.sh
+          git diff --exit-code -- components/tandemsim test/host
+      # faketandem's own client pairs with the C pump, and both pumps answer
+      # every session alike.
+      - name: The C pump answers as faketandem does
+        run: tools/tandemgen/gen.sh -check
