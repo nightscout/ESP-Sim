@@ -931,6 +931,9 @@ static bool connect_up(const struct ble_gap_event *event)
  * peripheral does, and each device takes its link up at the first news of
  * it, the end of its advertising set (reason 0, with the link's handle,
  * which comes before any of the link's traffic), or else the connect event. */
+#if CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE < 8192
+#error "CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE must be 8192 or more (sdkconfig.defaults): delete sdkconfig and build again"
+#endif
 #if CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT
 #error "CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT must be off (sdkconfig.defaults): delete sdkconfig and build again"
 #endif

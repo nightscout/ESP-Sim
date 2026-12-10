@@ -33,6 +33,10 @@ CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 # dropped them when the central's features read failed (an nRF52840's MTU
 # request was never answered). main/ble.c takes each link up early instead.
 CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT=n
+# The pump's and the CGMs' protocols run in the host task's callbacks (GATT
+# access, GAP events). At 4096 a plain G6 link left 192 bytes of it unused
+# (bench 2026-12-11), and the CareSens Air does more there.
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
 
 # Wi-Fi alongside Bluetooth, for the control panel
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
