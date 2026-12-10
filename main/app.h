@@ -6,6 +6,7 @@
 #include "cgm.h"
 #include "dash.h"
 #include "medtrum.h"
+#include "screen.h"
 #include "ypso.h"
 
 /* Which device the board is, as store_load_pump() persists it. One at a time;
@@ -70,8 +71,21 @@ void air_app_on_encrypted(int slot, const air_peer_t *id, bool authenticated);
 int air_app_on_write(int slot, air_chr_t chr, const uint8_t *p, size_t n);
 size_t air_app_on_read(int slot, air_chr_t chr, uint8_t *out, size_t cap);
 
-/* main.c: the pod's state, read-only (the CGM's virtual person reads its deliveries). */
+/* main.c: the pod's state, read-only (the CGM's virtual person reads its
+ * deliveries); NULL when the board is another pump. */
 const dash_state_t *pod_state(void);
+/* The panel's pump switch to a pod: a new one of this type when the type
+ * changes, or always with always_new; saved for the next boot. */
+void pod_select_type(dash_pod_type_t type, bool always_new);
+
+/* display.c: the board's own screen, if it has one (CONFIG_ESPSIM_DISPLAY):
+ * the network, then each running simulator in turn. */
+void display_start(uint8_t pump);
+/* What each simulator shows there. */
+void pod_display_status(sim_status_t *s);
+void ypso_app_display_status(sim_status_t *s);
+void medtrum_app_display_status(sim_status_t *s);
+bool cgm_app_display_status(sim_status_t *s); /* false: no sensor (CGM off); also the CareSens Air */
 
 /* medtrum_app.c: the simulated Medtrum Nano patch. */
 #define MEDTRUM_STATE_MAGIC 0x4d445452u /* "MDTR" */
@@ -168,6 +182,10 @@ bool panel_sta_joined(void);
 /* Whether the board is running its own access point, and its credentials. */
 bool panel_ap_active(void);
 void panel_ap_credentials(char ssid[33], char pass[17]);
+/* The network the panel is on, for the screen: the joined network and its
+ * address, else the board's own access point and its address. ip is "" while
+ * joining. */
+void panel_net_status(char ssid[33], char ip[16]);
 /* The panel's restart-after-a-second path, shared by the page handlers. */
 void panel_restart_soon(void);
 
@@ -176,7 +194,7 @@ void dns_start(void);
 void dns_stop(void);
 
 /* remote.c: the log at GET /log and new firmware at POST /ota, over Wi-Fi. */
-void remote_log_init(void); /* first thing at boot: keeps the log's last 32 KB */
+void remote_log_init(void); /* first thing at boot: keeps the log's last CONFIG_ESPSIM_LOG_KB KB */
 void remote_start(void *httpd_server);
 void ypso_app_clock_changed(void); /* the board's time or zone changed: the pump follows */
 bool store_load_clock(int64_t *t);

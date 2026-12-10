@@ -186,18 +186,18 @@ static dash_link_t command_loop(dash_pod_t *p);
 
 static dash_link_t eap_aka(dash_pod_t *p)
 {
-    static dash_msg_t m;
+    dash_msg_t *m = &p->work->eap_m;
     dash_eap_t e;
 
     dash_eap_new(&e, p->st.ltk, p->st.eap_aka_seq);
-    TRY(read_setup(p, &m));
-    if (dash_eap_parse_challenge(&e, &m) != 0) {
+    TRY(read_setup(p, m));
+    if (dash_eap_parse_challenge(&e, m) != 0) {
         return start_over(p, "could not parse the EAP-AKA challenge");
     }
-    dash_eap_response(&e, &m);
-    TRY(write_setup(p, &m));
-    TRY(read_setup(p, &m));
-    if (dash_eap_parse_success(&m) != 0) {
+    dash_eap_response(&e, m);
+    TRY(write_setup(p, m));
+    TRY(read_setup(p, m));
+    if (dash_eap_parse_success(m) != 0) {
         return start_over(p, "could not parse the EAP-AKA success");
     }
 
@@ -216,34 +216,34 @@ static dash_link_t eap_aka(dash_pod_t *p)
 
 static dash_link_t activation(dash_pod_t *p)
 {
-    static dash_msg_t m;
-    static dash_pair_t c;
+    dash_msg_t *m = &p->work->pair_m;
+    dash_pair_t *c = &p->work->pair;
 
-    TRY(read_setup(p, &m));
-    if (dash_pair_parse_sp1sp2(&c, &m) != 0) {
+    TRY(read_setup(p, m));
+    if (dash_pair_parse_sp1sp2(c, m) != 0) {
         return start_over(p, "could not parse SP1/SP2");
     }
-    TRY(read_setup(p, &m));
-    if (dash_pair_parse_sps1(&c, &m) != 0) {
+    TRY(read_setup(p, m));
+    if (dash_pair_parse_sps1(c, m) != 0) {
         return start_over(p, "could not parse SPS1");
     }
-    dash_pair_sps1(&c, &m);
-    TRY(write_setup(p, &m));
-    TRY(read_setup(p, &m));
-    if (dash_pair_parse_sps2(&c, &m) != 0) {
+    dash_pair_sps1(c, m);
+    TRY(write_setup(p, m));
+    TRY(read_setup(p, m));
+    if (dash_pair_parse_sps2(c, m) != 0) {
         return start_over(p, "could not parse SPS2");
     }
-    dash_pair_sps2(&c, &m);
-    TRY(write_setup(p, &m));
-    TRY(read_setup(p, &m));
-    if (dash_pair_parse_sp0gp0(&c, &m) != 0) {
+    dash_pair_sps2(c, m);
+    TRY(write_setup(p, m));
+    TRY(read_setup(p, m));
+    if (dash_pair_parse_sp0gp0(c, m) != 0) {
         return start_over(p, "could not parse SP0,GP0");
     }
-    dash_pair_p0(&c, &m);
-    TRY(write_setup(p, &m));
+    dash_pair_p0(c, m);
+    TRY(write_setup(p, m));
 
     lock(p);
-    memcpy(p->st.ltk, c.ltk, 16);
+    memcpy(p->st.ltk, c->ltk, 16);
     p->st.paired = true;
     p->st.eap_aka_seq = 1;
     save(p);
@@ -255,53 +255,53 @@ static dash_link_t activation(dash_pod_t *p)
 /* Omnipod 5 pairing: the pod's side of OmnipodKit's O5LTKExchanger. */
 static dash_link_t activation_o5(dash_pod_t *p)
 {
-    static dash_msg_t m, r;
-    static dash_o5_pair_t c;
+    dash_msg_t *m = &p->work->o5_m, *r = &p->work->o5_r;
+    dash_o5_pair_t *c = &p->work->o5;
 
-    c.identity_key = p->st.o5_key;
-    TRY(read_setup(p, &m));
-    if (dash_o5_parse_sp1sp2(&c, &m) != 0) {
+    c->identity_key = p->st.o5_key;
+    TRY(read_setup(p, m));
+    if (dash_o5_parse_sp1sp2(c, m) != 0) {
         return start_over(p, "could not parse SP1/SP2");
     }
-    TRY(read_setup(p, &m));
-    if (dash_o5_sps0(&c, &m, &r) != 0) {
+    TRY(read_setup(p, m));
+    if (dash_o5_sps0(c, m, r) != 0) {
         return start_over(p, "could not parse SPS0");
     }
-    TRY(write_setup(p, &r));
-    TRY(read_setup(p, &m));
-    if (dash_o5_sps1(&c, &m, &r) != 0) {
+    TRY(write_setup(p, r));
+    TRY(read_setup(p, m));
+    if (dash_o5_sps1(c, m, r) != 0) {
         return start_over(p, "could not parse SPS1");
     }
-    TRY(write_setup(p, &r));
-    TRY(read_setup(p, &m));
-    if (dash_o5_sps2_1(&c, &m, &r) != 0) {
+    TRY(write_setup(p, r));
+    TRY(read_setup(p, m));
+    if (dash_o5_sps2_1(c, m, r) != 0) {
         return start_over(p, "could not parse SPS2.1");
     }
-    TRY(write_setup(p, &r));
-    TRY(read_setup(p, &m));
-    if (dash_o5_sps2(&c, &m, &r) != 0) {
+    TRY(write_setup(p, r));
+    TRY(read_setup(p, m));
+    if (dash_o5_sps2(c, m, r) != 0) {
         return start_over(p, "could not parse SPS2");
     }
-    TRY(write_setup(p, &r));
-    TRY(read_setup(p, &m));
+    TRY(write_setup(p, r));
+    TRY(read_setup(p, m));
     {
         static const char want[] = "SP0,GP0";
-        if (m.payload_len != sizeof want - 1 || memcmp(m.payload, want, sizeof want - 1) != 0) {
+        if (m->payload_len != sizeof want - 1 || memcmp(m->payload, want, sizeof want - 1) != 0) {
             return start_over(p, "expected SP0,GP0");
         }
     }
     static const uint8_t p0[] = {'P', '0', '=', 0x00, 0x01, 0xa5};
-    dash_msg_new(&r, DASH_MSG_PAIRING, c.pod_id, c.pdm_id);
-    r.sas = true;
-    memcpy(r.payload, p0, sizeof p0);
-    r.payload_len = sizeof p0;
-    TRY(write_setup(p, &r));
+    dash_msg_new(r, DASH_MSG_PAIRING, c->pod_id, c->pdm_id);
+    r->sas = true;
+    memcpy(r->payload, p0, sizeof p0);
+    r->payload_len = sizeof p0;
+    TRY(write_setup(p, r));
 
     lock(p);
-    memcpy(p->st.ltk, c.ltk, 16);
+    memcpy(p->st.ltk, c->ltk, 16);
     p->st.paired = true;
     p->st.eap_aka_seq = 1;
-    memcpy(p->st.o5_pdm_id, c.pdm_id, 4);
+    memcpy(p->st.o5_pdm_id, c->pdm_id, 4);
     p->st.o5_has_pdm_id = true;
     save(p);
     advertise(p, true); /* now with the controller's id, which it scans for */
@@ -329,14 +329,18 @@ static dash_link_t session(dash_pod_t *p)
 
 void dash_pod_run(dash_pod_t *p)
 {
+    p->work = calloc(1, sizeof *p->work);
+    if (!p->work) {
+        DLOGE("no memory for a session's buffers");
+        return;
+    }
     lock(p);
     advertise(p, true);
     unlock(p);
-    for (;;) {
-        if (session(p) == DASH_LINK_STOP) {
-            return;
-        }
+    while (session(p) != DASH_LINK_STOP) {
     }
+    free(p->work);
+    p->work = NULL;
 }
 
 /* ---- commands --------------------------------------------------------------------- */

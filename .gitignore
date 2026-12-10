@@ -1,4 +1,5 @@
 build/
+build-c3/
 .cache/
 sdkconfig
 sdkconfig.old

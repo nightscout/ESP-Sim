@@ -213,6 +213,7 @@ typedef struct {
     bool adv_valid;
     uint8_t rx_buf[DASH_MSG_MAX + 48]; /* the link layer's reassembly */
     uint8_t tx_buf[DASH_MSG_MAX + 32]; /* the link layer's outgoing message */
+    struct dash_work *work;            /* a session's buffers, while dash_pod_run() runs */
 } dash_pod_t;
 
 enum { DASH_CRASH_BEFORE = 1, DASH_CRASH_AFTER = 2 };

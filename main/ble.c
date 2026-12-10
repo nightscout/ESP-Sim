@@ -13,6 +13,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+#include <stdlib.h>
 #include <string.h>
 
 #include "app.h"
@@ -290,10 +291,14 @@ static int gap_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gat
 
 /* ---- the YpsoPump's services, built at boot for the chosen firmware ---------- */
 
-static ble_uuid128_t y_svc_uuid[YS_COUNT], y_chr_uuid[YC_COUNT];
 static uint16_t ypso_handle[YC_COUNT];
-static struct ble_gatt_chr_def ypso_chrs[YS_COUNT][24];
-static struct ble_gatt_svc_def ypso_svcs[YS_COUNT + 1];
+/* The table NimBLE keeps pointers into for as long as it runs: made only on
+ * a board that is a YpsoPump. */
+static struct ypso_gatt {
+    ble_uuid128_t svc_uuid[YS_COUNT], chr_uuid[YC_COUNT];
+    struct ble_gatt_chr_def chrs[YS_COUNT][24];
+    struct ble_gatt_svc_def svcs[YS_COUNT + 1];
+} *yg;
 
 static int ypso_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -328,21 +333,26 @@ static int ypso_access(uint16_t conn_handle, uint16_t attr_handle, struct ble_ga
 
 static void ypso_build(void)
 {
+    yg = calloc(1, sizeof *yg);
+    if (!yg) {
+        ESP_LOGE(TAG, "no memory for the YpsoPump's services");
+        abort();
+    }
     int k = 0;
     for (int s = 0; s < YS_COUNT; s++) {
         if (!ypso_has_svc((ypso_fw_t)ypso_fw_id, (ypso_svc_t)s)) {
             continue;
         }
-        y_svc_uuid[s].u.type = BLE_UUID_TYPE_128;
-        ypso_uuid_le(ypso_svc_uuid((ypso_svc_t)s), y_svc_uuid[s].value);
+        yg->svc_uuid[s].u.type = BLE_UUID_TYPE_128;
+        ypso_uuid_le(ypso_svc_uuid((ypso_svc_t)s), yg->svc_uuid[s].value);
         int j = 0;
         for (int c = 0; c < YC_COUNT; c++) {
             const ypso_chr_info_t *ci = ypso_chr((ypso_chr_t)c);
             if (ci->svc != s || !ypso_has_chr((ypso_fw_t)ypso_fw_id, (ypso_chr_t)c)) {
                 continue;
             }
-            y_chr_uuid[c].u.type = BLE_UUID_TYPE_128;
-            ypso_uuid_le(ci->uuid, y_chr_uuid[c].value);
+            yg->chr_uuid[c].u.type = BLE_UUID_TYPE_128;
+            ypso_uuid_le(ci->uuid, yg->chr_uuid[c].value);
             /* Like the pump: nothing but its version strings until the phone has
              * bonded (an unencrypted link gets ATT 0x05 and pairs). */
             bool open = ci->clear && c != YC_AUTH_PASSWORD && c != YC_EXTENDED_READ && c != YC_WRITE_CHALLENGE;
@@ -353,22 +363,22 @@ static void ypso_build(void)
             if (ci->write) {
                 fl |= BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC;
             }
-            ypso_chrs[s][j++] = (struct ble_gatt_chr_def){
-                .uuid = &y_chr_uuid[c].u,
+            yg->chrs[s][j++] = (struct ble_gatt_chr_def){
+                .uuid = &yg->chr_uuid[c].u,
                 .access_cb = ypso_access,
                 .arg = (void *)(intptr_t)c,
                 .flags = fl,
                 .val_handle = &ypso_handle[c],
             };
         }
-        ypso_chrs[s][j] = (struct ble_gatt_chr_def){0};
-        ypso_svcs[k++] = (struct ble_gatt_svc_def){
+        yg->chrs[s][j] = (struct ble_gatt_chr_def){0};
+        yg->svcs[k++] = (struct ble_gatt_svc_def){
             .type = BLE_GATT_SVC_TYPE_PRIMARY,
-            .uuid = &y_svc_uuid[s].u,
-            .characteristics = ypso_chrs[s],
+            .uuid = &yg->svc_uuid[s].u,
+            .characteristics = yg->chrs[s],
         };
     }
-    ypso_svcs[k] = (struct ble_gatt_svc_def){0};
+    yg->svcs[k] = (struct ble_gatt_svc_def){0};
 }
 
 #define DEX_CHR(c, fl) \
@@ -1535,7 +1545,7 @@ void ble_start(uint8_t pump_mode, uint8_t fw, const char *ypso_name)
     const struct ble_gatt_svc_def *pump = pod_services;
     if (ypso_mode) {
         ypso_build();
-        pump = ypso_svcs;
+        pump = yg->svcs;
     } else if (medtrum_mode) {
         pump = medtrum_services;
     }

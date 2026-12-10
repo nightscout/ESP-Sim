@@ -213,6 +213,8 @@ typedef struct {
     uint8_t pdm_pub[64], pdm_nonce[16];
     uint8_t conf[16], ltk[16];
     const uint8_t *identity_key; /* the pod's certificate key (32 bytes) */
+    /* The pairing's plaintext and ciphertext: too large for the stack. */
+    uint8_t buf[DASH_MSG_MAX], ct[DASH_MSG_MAX];
 } dash_o5_pair_t;
 
 int dash_o5_parse_sp1sp2(dash_o5_pair_t *c, const dash_msg_t *m);
@@ -229,6 +231,18 @@ void dash_o5_derive(dash_o5_pair_t *c, const uint8_t shared[32]);
 void dash_o5_sps_nonce(const dash_o5_pair_t *c, bool from_pdm, uint8_t nonce[13]);
 void dash_o5_nonce_increment(uint8_t nonce[16]);
 void dash_o5_pod_transcript(const dash_o5_pair_t *c, uint8_t out[171]);
+
+/* What a session needs beyond the stack: its messages, and pairing's state.
+ * dash_pod_run() makes it, so that only a board that is a pod holds it. */
+struct dash_work {
+    dash_msg_t eap_m;                  /* EAP-AKA */
+    dash_msg_t pair_m;                 /* DASH pairing */
+    dash_pair_t pair;
+    dash_msg_t o5_m, o5_r;             /* Omnipod 5 pairing */
+    dash_o5_pair_t o5;
+    dash_msg_t loop_m;                 /* the command loop */
+    uint8_t loop_raw[DASH_MSG_MAX + 32];
+};
 /* The pod's self-signed X.509 certificate for its identity key. Returns its length. */
 int dash_o5_certificate(const uint8_t key[32], uint8_t *out, size_t size);
 

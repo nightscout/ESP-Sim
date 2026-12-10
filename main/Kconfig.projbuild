@@ -38,4 +38,34 @@ config ESPSIM_MEDTRUM_300
 
 endchoice
 
+config ESPSIM_LOG_KB
+    int "Log kept for GET /log (KB)"
+    range 4 64
+    default 16 if IDF_TARGET_ESP32C3
+    default 32
+    help
+        How much of the latest log the board keeps in RAM for GET /log
+        (tools/remote.sh log). The ESP32-C3 has no PSRAM: it keeps 16 KB,
+        leaving its heap room for Wi-Fi, Bluetooth and the control panel.
+
+config ESPSIM_DISPLAY
+    bool "Status screen (SSD1306 OLED, 72x40, I2C)"
+    default y if IDF_TARGET_ESP32C3
+    default n
+    help
+        Show the network and each running simulator's state on a small
+        SSD1306 OLED, as on the ESP32-C3 boards with a 0.42" screen. At boot
+        the board looks for the screen at I2C address 0x3C (or 0x3D) and
+        carries on without it if none answers.
+
+config ESPSIM_DISPLAY_SDA
+    int "Screen I2C data (SDA) GPIO"
+    depends on ESPSIM_DISPLAY
+    default 5
+
+config ESPSIM_DISPLAY_SCL
+    int "Screen I2C clock (SCL) GPIO"
+    depends on ESPSIM_DISPLAY
+    default 6
+
 endmenu

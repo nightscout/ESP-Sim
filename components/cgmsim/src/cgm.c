@@ -13,6 +13,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+#include <math.h>
 #include "cgm.h"
 
 #include <stdarg.h>
@@ -407,12 +408,16 @@ static const cgm_reading_t *latest(const cgm_t *c)
 static void make_reading(cgm_t *c, uint32_t n, int64_t now)
 {
     cgm_state_t *st = &c->st;
+    uint32_t prev_t = st->n_hist ? st->hist[st->n_hist - 1].t : 0;
     cgm_reading_t r = {
         .t = (uint32_t)(st->activated + (int64_t)n * CGM_READING_INTERVAL),
         .seq = st->n_hist && st->hist[st->n_hist - 1].seq > n ? st->hist[st->n_hist - 1].seq + 1 : n + 1, /* past a forced one */
         .state = cgm_current_state(st, now),
         .trend = st->trend,
     };
+    if (r.t <= prev_t) {
+        r.t = prev_t + 1; /* never before the last one's (a history from an older save) */
+    }
     if (st->pattern == CGM_PATTERN_PERSON) {
         /* The virtual person: the sensor's value now; the trend over the last
          * 15 minutes, as a Dexcom reports it. */
@@ -429,9 +434,21 @@ static void make_reading(cgm_t *c, uint32_t n, int64_t now)
     }
     if (r.state == CGM_STATE_OK || r.state == CGM_STATE_G6_NEEDS_CALIBRATION) {
         r.glucose = st->glucose;
-        if (st->pattern == CGM_PATTERN_MANUAL) {
-            int g = st->glucose + (st->trend * 5 + (st->trend >= 0 ? 5 : -5)) / 10;
-            st->glucose = (uint16_t)(g < 40 ? 40 : g > 400 ? 400 : g);
+        if (st->pattern == CGM_PATTERN_MANUAL && st->trend != 0) {
+            /* A sine wave round the set value whose steepest slope is the set
+             * trend (tenths of mg/dL a minute): the value rises first, and the
+             * reported trend is the wave's slope now. */
+            double slope = st->trend / 10.0; /* mg/dL a minute */
+            double w = 2 * M_PI / CGM_WAVE_PERIOD;
+            double amp = fabs(slope) / (w * 60.0); /* the peak slope a minute = amp * w * 60 */
+            if (c->wave_t0 < 0) {
+                c->wave_t0 = r.t;
+            }
+            double ph = w * (double)((int64_t)r.t - c->wave_t0);
+            int g = (int)lround(st->glucose + (slope >= 0 ? amp : -amp) * sin(ph));
+            r.glucose = (uint16_t)(g < 40 ? 40 : g > 400 ? 400 : g);
+            long tr = lround(st->trend * cos(ph));
+            r.trend = (int8_t)(tr > 127 ? 127 : tr < -127 ? -127 : tr);
         }
     } else {
         r.trend = NO_TREND;
@@ -455,6 +472,7 @@ void cgm_init(cgm_t *c, const cgm_state_t *st, const cgm_io_t *io)
     }
     /* After a restart, offer an unsent reading at once. */
     c->window_end = io->now(io->ctx) + WINDOW;
+    c->wave_t0 = -1;
 }
 
 void cgm_tick(cgm_t *c)
@@ -469,6 +487,12 @@ void cgm_tick(cgm_t *c)
         person_advance(c, now); /* a step a minute, between readings too */
     }
     uint32_t n = now > st->activated ? (uint32_t)((now - st->activated) / CGM_READING_INTERVAL) : 0;
+    if (st->next_n > n + 1) {
+        /* Ahead of the clock (a save from another interval, or the clock moved back):
+         * the next reading is due now, not hours away. */
+        logf_(c, "next reading was due at slot %u, now at %u: resetting", (unsigned)st->next_n, (unsigned)n);
+        st->next_n = n;
+    }
     if (st->kind == CGM_AIR) {
         /* The Air's radio is air.c's: only the readings are made here. */
         if (st->n_hist == 0 || n >= st->next_n) {
@@ -966,6 +990,7 @@ void cgm_set_glucose(cgm_t *c, uint16_t glucose, int8_t trend)
 {
     c->st.glucose = glucose < 40 ? 40 : glucose > 400 ? 400 : glucose;
     c->st.trend = trend;
+    c->wave_t0 = -1; /* the wave starts at the next reading */
     if (c->st.pattern == CGM_PATTERN_PERSON) {
         /* The virtual person's own glucose moves there and carries on from it
          * (their meals, insulin on board and the rest unchanged): otherwise the

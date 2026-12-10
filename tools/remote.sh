@@ -2,9 +2,11 @@
 # Talk to an ESP-Sim board over Wi-Fi (main/remote.c).
 #
 #   tools/remote.sh log   [host]   follow the board's log (Ctrl-C to stop)
-#   tools/remote.sh flash [host]   send build/esp_sim_dash.bin; the board
-#                                  restarts into it, and rolls it back if it
-#                                  does not stay up a minute
+#   tools/remote.sh flash [host] [build-dir]
+#                                  send <build-dir>/esp_sim_dash.bin (default
+#                                  build/; build-c3/ for an ESP32-C3); the
+#                                  board restarts into it, and rolls it back
+#                                  if it does not stay up a minute
 #
 # host: an address or name, or $ESPSIM_HOST.
 set -e
@@ -31,7 +33,7 @@ log)
     done
     ;;
 flash)
-    bin=$(dirname "$0")/../build/esp_sim_dash.bin
+    bin=$(dirname "$0")/../${3:-build}/esp_sim_dash.bin
     [ -f "$bin" ] || { echo "no $bin: build first (idf.py build)" >&2; exit 1; }
     curl -sS --fail-with-body -m 300 -H 'Content-Type: application/octet-stream' \
         --data-binary @"$bin" "http://$host/ota"

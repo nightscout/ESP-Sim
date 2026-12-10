@@ -8,6 +8,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -22,7 +23,9 @@
 
 static const char *TAG = "ypso";
 
-static ypso_t pump;
+/* Made when the board is a YpsoPump, and only then: as any other pump the
+ * board keeps this memory. */
+static ypso_t *pump;
 static SemaphoreHandle_t mu;
 
 static int64_t now_s(void *ctx)
@@ -76,15 +79,15 @@ static void tick_task(void *arg)
              * change in its history. Forward is the time the board was off. */
             if (now < last - 5) {
                 ESP_LOGW(TAG, "the board's clock went back %lld s", (long long)(last - now));
-                pump.st.clock_offset += last - now;
-                ypso_clock_to_local(&pump);
+                pump->st.clock_offset += last - now;
+                ypso_clock_to_local(pump);
             }
             if (off != known) {
-                pump.st.clock_offset += known - off;
+                pump->st.clock_offset += known - off;
                 known = off;
-                ypso_clock_to_local(&pump);
+                ypso_clock_to_local(pump);
             }
-            ypso_tick(&pump);
+            ypso_tick(pump);
         });
         last = now;
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -93,6 +96,11 @@ static void tick_task(void *arg)
 
 void ypso_app_start(void)
 {
+    pump = calloc(1, sizeof *pump);
+    if (!pump) {
+        ESP_LOGE(TAG, "no memory for the YpsoPump");
+        abort();
+    }
     mu = xSemaphoreCreateMutex();
     ypso_state_t st;
     if (!store_load_ypso(&st)) {
@@ -104,14 +112,14 @@ void ypso_app_start(void)
     }
     /* A saved pump keeps its serial, whatever it is: the phone knows the
      * pump by it. Only a new pump gets one (ypso_state_fresh). */
-    ypso_init(&pump, &st, &io);
-    store_save_ypso(NULL, &pump.st); /* keeps a server key made for an older save */
-    ypso_set_open(&pump, store_load_ypso_open());
+    ypso_init(pump, &st, &io);
+    store_save_ypso(NULL, &pump->st); /* keeps a server key made for an older save */
+    ypso_set_open(pump, store_load_ypso_open());
     /* A real pump's clock runs on its battery. The board's may have restarted
      * from a save older than the pump's newest entry: never before that. */
-    if (pump.st.n_events) {
-        const ypso_event_t *e = &pump.st.events[pump.st.n_events - 1];
-        int64_t newest = (int64_t)e->t + 946684800LL - utc_offset(NULL) - pump.st.clock_offset;
+    if (pump->st.n_events) {
+        const ypso_event_t *e = &pump->st.events[pump->st.n_events - 1];
+        int64_t newest = (int64_t)e->t + 946684800LL - utc_offset(NULL) - pump->st.clock_offset;
         struct timeval tv;
         gettimeofday(&tv, NULL);
         if (newest >= tv.tv_sec) {
@@ -122,42 +130,67 @@ void ypso_app_start(void)
         }
     }
     if (time(NULL) > 1750000000) { /* the board knows the time (it survives a restart) */
-        ypso_clock_to_local(&pump);
+        ypso_clock_to_local(pump);
     }
     char name[24];
     ypso_name(&st, name);
     ESP_LOGW(TAG, "simulating %s, firmware %s: delivers nothing, for test phones only", name, ypso_fw(st.fw)->master);
-    ESP_LOGI(TAG, "%s", pump.open ? "open: any phone gets in without the pump's password"
+    ESP_LOGI(TAG, "%s", pump->open ? "open: any phone gets in without the pump's password"
                                   : "closed: only the pump's own sign-in password gets in");
     xTaskCreatePinnedToCore(tick_task, "ypso", 4096, NULL, 4, NULL, tskNO_AFFINITY);
 }
 
 const ypso_state_t *ypso_app_state(void)
 {
-    return &pump.st;
+    return &pump->st;
+}
+
+void ypso_app_display_status(sim_status_t *s)
+{
+    if (!pump) {
+        return;
+    }
+    int32_t reservoir;
+    bool suspended;
+    LOCKED({
+        reservoir = pump->st.reservoir;
+        suspended = pump->st.suspended;
+    });
+    snprintf(s->name, sizeof s->name, "Ypso");
+    s->connected = ble_connected();
+    int32_t passkey = ble_passkey();
+    if (passkey >= 0) {
+        snprintf(s->state, sizeof s->state, "PIN %06ld", (long)passkey);
+    } else if (reservoir < 0) {
+        snprintf(s->state, sizeof s->state, "no cartridge");
+    } else if (suspended) {
+        snprintf(s->state, sizeof s->state, "suspended");
+    } else {
+        snprintf(s->state, sizeof s->state, "%ld.%02ldU left", (long)(reservoir / 100), (long)(reservoir % 100));
+    }
 }
 
 void ypso_app_on_connect(void)
 {
-    LOCKED(ypso_on_connect(&pump));
+    LOCKED(ypso_on_connect(pump));
 }
 
 void ypso_app_on_disconnect(void)
 {
-    LOCKED(ypso_on_disconnect(&pump));
+    LOCKED(ypso_on_disconnect(pump));
 }
 
 int ypso_app_on_read(ypso_chr_t c, uint8_t *out, size_t cap, size_t *len)
 {
     int rc;
-    LOCKED(rc = ypso_on_read(&pump, c, out, cap, len));
+    LOCKED(rc = ypso_on_read(pump, c, out, cap, len));
     return rc;
 }
 
 int ypso_app_on_write(ypso_chr_t c, const uint8_t *p, size_t n)
 {
     int rc;
-    LOCKED(rc = ypso_on_write(&pump, c, p, n));
+    LOCKED(rc = ypso_on_write(pump, c, p, n));
     return rc;
 }
 
@@ -165,14 +198,17 @@ int ypso_app_on_write(ypso_chr_t c, const uint8_t *p, size_t n)
 void ypso_app_clock_changed(void)
 {
     if (mu) {
-        LOCKED(ypso_clock_to_local(&pump));
+        LOCKED(ypso_clock_to_local(pump));
     }
 }
 
 uint32_t ypso_app_delivered(void)
 {
+    if (!pump) {
+        return 0;
+    }
     uint32_t v;
-    LOCKED(v = pump.st.delivered_total);
+    LOCKED(v = pump->st.delivered_total);
     return v;
 }
 
@@ -180,15 +216,18 @@ uint32_t ypso_app_delivered(void)
  * them (index 0 the newest): for /ypsohistory. */
 size_t ypso_app_history_text(char *out, size_t cap, int max)
 {
+    if (!pump) {
+        return (size_t)snprintf(out, cap, "no YpsoPump\n");
+    }
     size_t n = 0;
     if (!mu) {
         return (size_t)snprintf(out, cap, "no YpsoPump\n");
     }
     xSemaphoreTake(mu, portMAX_DELAY);
     n += (size_t)snprintf(out + n, cap - n, "%u entries, newest seq %lu; index seq type stamp(pump wall) v0 v1 v2\n",
-                          (unsigned)pump.st.n_events, (unsigned long)pump.st.event_seq);
-    for (int i = 0; i < max && i < pump.st.n_events && n + 80 < cap; i++) {
-        const ypso_event_t *e = &pump.st.events[pump.st.n_events - 1 - i];
+                          (unsigned)pump->st.n_events, (unsigned long)pump->st.event_seq);
+    for (int i = 0; i < max && i < pump->st.n_events && n + 80 < cap; i++) {
+        const ypso_event_t *e = &pump->st.events[pump->st.n_events - 1 - i];
         time_t w = (time_t)e->t + 946684800;
         struct tm tm;
         gmtime_r(&w, &tm);
@@ -202,8 +241,11 @@ size_t ypso_app_history_text(char *out, size_t cap, int max)
 
 size_t ypso_app_status_json(char *out, size_t cap)
 {
+    if (!pump) {
+        return 0;
+    }
     size_t n;
-    LOCKED(n = ypso_status_json(&pump, out, cap));
+    LOCKED(n = ypso_status_json(pump, out, cap));
     if (n == 0 || n + 40 > cap) {
         return 0;
     }
@@ -255,22 +297,25 @@ static bool command_is(const char *j, const char *name)
 
 const char *ypso_app_command(const char *body, char *reply, size_t cap)
 {
+    if (!pump) {
+        return "the board is not a YpsoPump";
+    }
     long v;
     reply[0] = 0;
     if (command_is(body, "ypsoReservoir")) {
         if (!json_number(body, "hundredths", &v) || v < -1 || v > 30000) {
             return "hundredths is -1 (no cartridge) to 30000 (300 U)";
         }
-        LOCKED(ypso_set_reservoir(&pump, (int32_t)v));
+        LOCKED(ypso_set_reservoir(pump, (int32_t)v));
     } else if (command_is(body, "ypsoCartridge") || command_is(body, "ypsoPrimeLine") ||
                command_is(body, "ypsoFillCannula")) {
         if (!json_number(body, "hundredths", &v) || v < 1 || v > 30000) {
             return "hundredths is 1 to 30000 (0.01 to 300 U)";
         }
         const char *no;
-        LOCKED(no = command_is(body, "ypsoCartridge")   ? ypso_change_cartridge(&pump, (int32_t)v)
-                    : command_is(body, "ypsoPrimeLine") ? ypso_prime_line(&pump, (int32_t)v)
-                                                        : ypso_fill_cannula(&pump, (int32_t)v));
+        LOCKED(no = command_is(body, "ypsoCartridge")   ? ypso_change_cartridge(pump, (int32_t)v)
+                    : command_is(body, "ypsoPrimeLine") ? ypso_prime_line(pump, (int32_t)v)
+                                                        : ypso_fill_cannula(pump, (int32_t)v));
         if (no) {
             return no;
         }
@@ -278,20 +323,20 @@ const char *ypso_app_command(const char *body, char *reply, size_t cap)
         if (!json_number(body, "level", &v) || v < 0 || v > 6) {
             return "level is 0 to 5 (×20 %), or 6 (invalid)";
         }
-        LOCKED(ypso_set_battery(&pump, (uint8_t)v));
+        LOCKED(ypso_set_battery(pump, (uint8_t)v));
     } else if (command_is(body, "ypsoSuspend")) {
         if (!json_number(body, "on", &v)) {
             return "want {\"on\": true|false}";
         }
-        LOCKED(ypso_set_suspended(&pump, v != 0));
+        LOCKED(ypso_set_suspended(pump, v != 0));
     } else if (command_is(body, "ypsoOpen")) {
         if (!json_number(body, "on", &v)) {
             return "want {\"on\": true|false}";
         }
-        LOCKED(ypso_set_open(&pump, v != 0));
+        LOCKED(ypso_set_open(pump, v != 0));
         store_save_ypso_open(v != 0);
     } else if (command_is(body, "ypsoReboot")) {
-        LOCKED(ypso_reboot(&pump));
+        LOCKED(ypso_reboot(pump));
     } else if (command_is(body, "ypsoForgetBonds")) {
         ble_forget_bonds();
         ESP_LOGI(TAG, "Bluetooth bonds forgotten: the phone pairs again");

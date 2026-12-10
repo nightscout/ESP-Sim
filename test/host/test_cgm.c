@@ -197,7 +197,7 @@ static void test_g7(void)
     run(&c, 1);
     const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
     CHECK(r->state == CGM_STATE_OK && r->glucose == 150 && r->trend == 10);
-    CHECK(c.st.glucose == 155); /* +1 mg/dL/min for 5 minutes */
+    CHECK(c.st.glucose == 150); /* the wave's centre stays */
     CHECK(fk.advertising);
 
     /* The phone connects and listens to auth: it is told the session is
@@ -303,7 +303,7 @@ static void test_g6_passive(void)
     const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
     CHECK(le32(fk.sent[g].p + 6) == r->t - c.st.activated);
     CHECK(le16(fk.sent[g].p + 10) == r->glucose && fk.sent[g].p[12] == 6);
-    CHECK((int8_t)fk.sent[g].p[13] == -20);
+    CHECK((int8_t)fk.sent[g].p[13] == r->trend && r->trend >= -20 && r->trend <= 20); /* -20 times the wave's cosine */
 
     /* Backfill: frames, then 0x51 whose length, CRC and times match them, as
      * CGMBLEKit checks. */
@@ -673,16 +673,20 @@ static void test_status(void)
     /* In warm-up the reading has no glucose: no trend and no change. */
     CHECK(strstr(js, "\"trend\":null,\"delta\":null}"));
     /* The last reading's trend as sent, and the change from the one before:
-     * 2 mg/dL a minute is 10 mg/dL a reading. */
+     * a 2 mg/dL/min wave: 5 minutes in, 30 degrees on, it has risen 10 and slopes 17 tenths. */
     cgm_skip_warmup(&c);
     cgm_set_glucose(&c, 120, 20);
     run(&c, 2 * CGM_READING_INTERVAL);
     cgm_status_json(&c, js, sizeof js);
-    CHECK(strstr(js, "\"state\":6,") && strstr(js, "\"trend\":20,\"delta\":10}"));
+    char want[48];
+    const cgm_reading_t *l1 = &c.st.hist[c.st.n_hist - 1], *l0 = &c.st.hist[c.st.n_hist - 2];
+    snprintf(want, sizeof want, "\"trend\":%d,\"delta\":%d}", l1->trend, l1->glucose - l0->glucose);
+    CHECK(strstr(js, "\"state\":6,") && strstr(js, want));
     /* A missed reading between: the change is not known. */
     c.st.hist[c.st.n_hist - 2].seq -= 1;
     cgm_status_json(&c, js, sizeof js);
-    CHECK(strstr(js, "\"trend\":20,\"delta\":null}"));
+    snprintf(want, sizeof want, "\"trend\":%d,\"delta\":null}", l1->trend);
+    CHECK(strstr(js, want));
     cgm_new_sensor(&c, CGM_G6, "81AB7Q");
     CHECK(c.st.kind == CGM_G6 && strcmp(c.st.id, "81AB7Q") == 0 && c.st.n_hist == 0);
     cgm_new_sensor(&c, CGM_OFF, NULL);
@@ -1053,6 +1057,59 @@ static void test_g6_backfill_request(void)
     cgm_on_disconnect(&c);
 }
 
+/* ---- Fixed mode: a sine wave round the set value ------------------------------------ */
+
+static void test_fixed_wave(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "81AB7Q", fk.now);
+    cgm_init(&c, &st, &fio);
+    cgm_skip_warmup(&c);
+    cgm_set_glucose(&c, 100, 50);
+    run(&c, 3 * 3600); /* history full */
+    /* Its steepest slope the trend, +5 mg/dL/min: 100 +/- 48. */
+    cgm_set_glucose(&c, 100, 50);
+    int lo = 999, hi = 0, up = 0, down = 0;
+    for (int m = 0; m < 12; m++) { /* a 60-minute wave, a reading every 5 */
+        run(&c, CGM_READING_INTERVAL);
+        const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
+        lo = r->glucose < lo ? r->glucose : lo;
+        hi = r->glucose > hi ? r->glucose : hi;
+        up += r->trend > 0;
+        down += r->trend < 0;
+    }
+    CHECK(hi >= 145 && hi <= 149 && lo >= 51 && lo <= 55);
+    CHECK(up >= 4 && down >= 4 && c.st.glucose == 100); /* the trend follows the slope; the centre stays */
+    /* Trend 0 holds the value flat. */
+    cgm_set_glucose(&c, 120, 0);
+    run(&c, 3 * CGM_READING_INTERVAL);
+    CHECK(c.st.hist[c.st.n_hist - 1].glucose == 120 && c.st.hist[c.st.n_hist - 1].trend == 0);
+}
+
+/* ---- a save whose next reading is hours ahead heals itself ------------------------- */
+
+static void test_next_reading_ahead(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "81AB7Q", fk.now);
+    st.activated = fk.now - 3 * 86400;
+    st.session_start = st.activated;
+    st.warmup_done = st.activated;
+    st.next_n = (uint32_t)(3 * 86400 / 60); /* counted in minutes, as a build with a 1-minute interval would save it */
+    cgm_init(&c, &st, &fio);
+    run(&c, 1);
+    CHECK(c.st.n_hist == 1);
+    CHECK(c.st.next_n <= (uint32_t)(3 * 86400 / CGM_READING_INTERVAL) + 1);
+    run(&c, CGM_READING_INTERVAL);
+    CHECK(c.st.n_hist == 2 && c.st.hist[1].t > c.st.hist[0].t);
+}
+
 void test_cgm_all(void)
 {
     test_formats();
@@ -1068,6 +1125,8 @@ void test_cgm_all(void)
     test_g6_xdrip_with_observer();
     test_g6_backfill_request();
     test_g6_battery_anubis();
+    test_fixed_wave();
+    test_next_reading_ahead();
     test_status();
     test_person();
 }

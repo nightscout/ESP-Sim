@@ -2,7 +2,8 @@
  * Remote access over Wi-Fi, for developers: the log and new firmware.
  *
  *   GET  /log?since=N  the log, from byte N of everything logged since boot
- *                      (the last 32 KB are kept). The X-Log-Next header is
+ *                      (the last CONFIG_ESPSIM_LOG_KB KB are kept: 32,
+ *                      16 on the ESP32-C3). The X-Log-Next header is
  *                      the N for the next call; a smaller one than sent means
  *                      the board restarted.
  *   GET  /ypsohistory  the YpsoPump's event log, newest first.
@@ -24,10 +25,15 @@
 #include "app.h"
 #include "esp_app_desc.h"
 #include "esp_attr.h"
-#include "esp_cpu_utils.h"
 #include "esp_debug_helpers.h"
 #include "esp_private/panic_internal.h"
+#include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+#include "esp_cpu_utils.h"
 #include "xtensa_context.h"
+#else
+#include "riscv/rvruntime-frames.h"
+#endif
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -41,7 +47,10 @@ static const char *TAG = "remote";
 
 /* ---- the log ring ----------------------------------------------------------------------- */
 
-#define RING (32 * 1024)
+#ifndef CONFIG_ESPSIM_LOG_KB
+#define CONFIG_ESPSIM_LOG_KB 32 /* an sdkconfig from before the option: as it was */
+#endif
+#define RING (CONFIG_ESPSIM_LOG_KB * 1024)
 static char ring[RING];
 static uint32_t total; /* bytes ever logged since boot */
 static portMUX_TYPE ring_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -128,6 +137,7 @@ void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
     }
     crash.task[k] = 0;
     crash.depth = 0;
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
     const XtExcFrame *xf = info->frame;
     if (xf) {
         esp_backtrace_frame_t f = {.pc = xf->pc, .sp = xf->a1, .next_pc = xf->a0, .exc_frame = (void *)xf};
@@ -137,6 +147,15 @@ void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
             crash.pc[crash.depth++] = esp_cpu_process_stack_pc(f.pc);
         }
     }
+#else
+    /* RISC-V (the C3) keeps no frame chain to walk without eh_frame: the
+     * faulting PC and its return address only. */
+    const RvExcFrame *rf = info->frame;
+    if (rf) {
+        crash.pc[crash.depth++] = rf->mepc;
+        crash.pc[crash.depth++] = rf->ra;
+    }
+#endif
     /* The log's last lines (the ring is intact; its lock is not taken here). */
     uint32_t end = total, n = end < CRASH_TAIL ? end : CRASH_TAIL;
     for (uint32_t i = 0; i < n; i++) {
@@ -205,7 +224,7 @@ static esp_err_t get_log(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "X-Log-Next", next);
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    /* In small pieces: no 32 KB buffer to spare. Lines logged meanwhile may
+    /* In small pieces: no buffer the size of the log to spare. Lines logged meanwhile may
      * overwrite the oldest part; that much is lost, nothing else. */
     char piece[512];
     for (uint32_t at = from; at < end;) {

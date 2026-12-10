@@ -34,6 +34,7 @@ typedef enum {
 
 #define CGM_READING_INTERVAL 300 /* seconds */
 #define CGM_HISTORY 36           /* readings kept for backfill: 3 hours */
+#define CGM_WAVE_PERIOD 3600 /* seconds: Fixed mode's sine wave, centre = the glucose, peak slope = the trend */
 #define CGM_STATE_VERSION 1
 
 /* Algorithm states, as both G6 and G7 number them. */
@@ -201,6 +202,7 @@ typedef struct {
     bool advertising;
     int64_t window_end;
     int64_t rx_until;         /* G6: advertise for the receiver slot until then */
+    int64_t wave_t0;          /* Fixed mode: the first reading after the value was set (Unix seconds), -1 until then */
     int64_t force_until;      /* the panel's "advertise now": advertise until then, whatever is due */
 } cgm_t;
 

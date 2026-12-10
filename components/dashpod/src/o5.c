@@ -201,7 +201,7 @@ static int open_phone(dash_o5_pair_t *c, const dash_msg_t *in, const char *key, 
 
 static void seal_pod(dash_o5_pair_t *c, dash_msg_t *out, const char *key, const uint8_t *pt, size_t n)
 {
-    static uint8_t ct[DASH_MSG_MAX];
+    uint8_t *ct = c->ct;
     uint8_t nonce[13];
     dash_o5_sps_nonce(c, false, nonce);
     dash_ccm_encrypt(c->conf, nonce, NULL, 0, pt, n, ct);
@@ -211,13 +211,13 @@ static void seal_pod(dash_o5_pair_t *c, dash_msg_t *out, const char *key, const 
 
 int dash_o5_sps2_1(dash_o5_pair_t *c, const dash_msg_t *in, dash_msg_t *out)
 {
-    static uint8_t buf[DASH_MSG_MAX];
+    uint8_t *buf = c->buf;
     int n = open_phone(c, in, "SPS2.1=", buf);
     if (n < 0) {
         return -1;
     }
     DLOGI("O5 pairing: the phone's certificate, %d bytes", n);
-    n = dash_o5_certificate(c->identity_key, buf, sizeof buf);
+    n = dash_o5_certificate(c->identity_key, buf, sizeof c->buf);
     if (n < 0) {
         return -1;
     }
@@ -227,13 +227,13 @@ int dash_o5_sps2_1(dash_o5_pair_t *c, const dash_msg_t *in, dash_msg_t *out)
 
 int dash_o5_sps2(dash_o5_pair_t *c, const dash_msg_t *in, dash_msg_t *out)
 {
-    static uint8_t buf[DASH_MSG_MAX];
+    uint8_t *buf = c->buf;
     int n = open_phone(c, in, "SPS2=", buf);
     if (n < 64) {
         return -1;
     }
     DLOGI("O5 pairing: the phone's certificate and signature, %d bytes", n);
-    n = dash_o5_certificate(c->identity_key, buf, sizeof buf - 64);
+    n = dash_o5_certificate(c->identity_key, buf, sizeof c->buf - 64);
     if (n < 0) {
         return -1;
     }

@@ -52,6 +52,7 @@ static int sta_failures;
 static bool ap_started;
 static bool sta_joined;
 static bool sntp_started;
+static char sta_ssid[33]; /* the saved network, "" if none */
 
 void panel_ap_credentials(char ssid[33], char pass[17])
 {
@@ -142,6 +143,7 @@ static void wifi_start(void)
         wifi_config_t sta = {0};
         memcpy(sta.sta.ssid, ssid, strlen(ssid));
         memcpy(sta.sta.password, pass, strlen(pass));
+        snprintf(sta_ssid, sizeof sta_ssid, "%s", ssid);
         esp_wifi_set_mode(WIFI_MODE_STA);
         esp_wifi_set_config(WIFI_IF_STA, &sta);
         ESP_LOGI(TAG, "joining \"%s\"", ssid);
@@ -156,6 +158,25 @@ bool panel_sta_joined(void)
     return sta_joined;
 }
 
+void panel_net_status(char ssid[33], char ip[16])
+{
+    const char *key;
+    if (sta_joined || !ap_started) {
+        snprintf(ssid, 33, "%s", sta_ssid);
+        key = "WIFI_STA_DEF";
+    } else {
+        char pass[17];
+        panel_ap_credentials(ssid, pass);
+        key = "WIFI_AP_DEF";
+    }
+    ip[0] = 0;
+    esp_netif_ip_info_t info;
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey(key);
+    if ((sta_joined || ap_started) && netif && esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr) {
+        snprintf(ip, 16, IPSTR, IP2STR(&info.ip));
+    }
+}
+
 bool panel_ap_active(void)
 {
     return ap_started;
@@ -165,6 +186,9 @@ bool panel_ap_active(void)
 
 static esp_err_t send_status(httpd_req_t *req)
 {
+    if (!the_pod) {
+        return httpd_resp_send_404(req); /* the board is another pump */
+    }
     char json[1024];
     int n = dash_pod_status_json(the_pod, json, sizeof json);
     if (n < 0) {
@@ -210,7 +234,7 @@ static esp_err_t post_command(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request body");
         return ESP_OK;
     }
-    const char *err = dash_pod_panel_command(the_pod, body, (size_t)n);
+    const char *err = the_pod ? dash_pod_panel_command(the_pod, body, (size_t)n) : "the board is not a pod";
     if (err) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err);
         return ESP_OK;
@@ -337,11 +361,7 @@ esp_err_t panel_post_ypso(httpd_req_t *req)
             /* The Medtrum base: nothing to prepare. medtrum_app_start() loads
              * the saved base, or makes a fresh one, on the next boot. */
         } else if (pod_type == 0 || pod_type == 1) {
-            char cmd[64];
-            snprintf(cmd, sizeof cmd, "{\"command\":\"setPodType\",\"value\":%ld}", pod_type);
-            if (boot_pump == PUMP_YPSO || pod_type != the_pod->st.pod_type) {
-                dash_pod_panel_command(the_pod, cmd, strlen(cmd));
-            }
+            pod_select_type(pod_type == 1 ? DASH_POD_O5 : DASH_POD_DASH, boot_pump == PUMP_YPSO);
         }
         if (pump != boot_pump) {
             /* Another kind of pump: the old one's bonds go, the CGM's stay. */
