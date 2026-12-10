@@ -892,11 +892,38 @@ static void ypso_note_peer(uint16_t conn)
     ESP_LOGI(TAG, "YpsoPump bonded devices: %u of %d", (unsigned)n, YPSO_MAX_PEERS);
 }
 
+/* Whether a connect event leaves a link up. NimBLE reports a peripheral's
+ * connection only after reading the central's features, with that read's
+ * status: a non-zero one other than the three that mean the controller tore
+ * the link down (0x3E, 0x08, 0x22) still has the link up (NimBLE's own
+ * comment). Bench 2026-12-10: an nRF52840 central (SoftDevice S140 7.3.0)
+ * answers the features read with 0x1A (unsupported remote feature), and every
+ * link it made was dropped as "did not come up". */
+static bool connect_up(const struct ble_gap_event *event)
+{
+    int st = event->connect.status;
+    if (st == 0) {
+        return true;
+    }
+    if (st == BLE_ERR_CONN_ESTABLISHMENT || st == BLE_ERR_CONN_SPVN_TMO || st == BLE_ERR_LMP_LL_RSP_TMO ||
+        st == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT) || st == BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO) ||
+        st == BLE_HS_HCI_ERR(BLE_ERR_LMP_LL_RSP_TMO) || st == BLE_HS_ETIMEOUT || st == BLE_HS_EAPP) {
+        return false;
+    }
+    struct ble_gap_conn_desc d;
+    if (ble_gap_conn_find(event->connect.conn_handle, &d) != 0) {
+        return false;
+    }
+    ESP_LOGW(TAG, "link %u is up though its connect status is %d (the central's features read): kept",
+             event->connect.conn_handle, st);
+    return true;
+}
+
 static int pod_gap_event(struct ble_gap_event *event, void *arg)
 {
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status == 0) {
+        if (connect_up(event)) {
             pod_conn = event->connect.conn_handle;
             security_for(true);
             ESP_LOGI(TAG, "phone connected to the %s", ypso_mode ? "YpsoPump" : "pod");
@@ -1060,7 +1087,7 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
     bool air = cgm_app_is_air();
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status == 0) {
+        if (connect_up(event)) {
             uint16_t h = event->connect.conn_handle;
             int slot = -1;
             for (int i = 0; i < (air ? AIR_CONNS : 1); i++) {
@@ -1176,7 +1203,7 @@ static int medtrum_gap_event(struct ble_gap_event *event, void *arg)
 {
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status == 0) {
+        if (connect_up(event)) {
             medtrum_conn = event->connect.conn_handle;
             ESP_LOGI(TAG, "phone connected to the Medtrum base");
             push_medtrum(MEDTRUM_EV_CONNECTED, NULL, 0);
