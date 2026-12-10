@@ -446,6 +446,16 @@ plus the serial's last 4 characters, from a random address of its own. The
 serial is made up (`ZZSIM` and 7 digits unless you type one) and is not a real
 sensor's; the 6-digit PIN is random unless you set it. The panel shows both.
 
+Like a real sensor, it advertises in a **burst once a minute**: about 5
+seconds, at the same second of every minute (fixed per simulated sensor, shown
+in the panel), and not at all while a link is up. A real sensor did this on
+the bench (a worn sensor scanned from a Mac for 45 minutes: a 4.2-4.9 s
+connectable burst each minute, within a quarter of a second of the same
+second). An app that connects only when it likes will miss most bursts, as it
+would with the real sensor. The sim's clock ticks once a second, so its burst
+edges are a second apart, not a quarter of one. Untick *Advertise as the
+sensor* to advertise whenever there is room for a link, as before.
+
 The protocol follows [Juggluco](https://github.com/j-kaltes/Juggluco)'s open
 code (GPL-3.0-or-later: `AirGattCallback.java` and `air/{air.hpp,java.cpp}`),
 which is the app side; the simulator is its mirror. Nothing here was compared
@@ -531,6 +541,16 @@ AIR_REPLAY_DIR=/path/to/folder idf.py reconfigure build
 Then the panel offers *Replay the built-in recording* when starting a new Air,
 optionally started up to 143 records (12 hours) ago, so that the first records
 are there at once. Without `AIR_REPLAY_DIR` the build and the Air are as above.
+
+A version 2 recording (`AIRRPL2`) also says, for each record, what an app's
+calculation should show (a number, below or above range, a sensor state, or no
+reading; the trend; and whether a fingerstick calibration may be offered for
+it). The panel's *An app should show* line and the log give the newest one, so
+a bench run can be compared with the app record by record. A calibration
+itself is not simulated: it is a blood glucose the person enters in the app and
+the app's calculation uses; nothing of it is sent to the sensor. The synthetic
+values (no recording) come from a made-up mapping, not the sensor's own
+calculation, so an app's numbers will not match the panel's glucose then.
 
 Its JSON API is the CGM's (`GET /cgm/status`, `POST /cgm/command`):
 `{"command": "cgmNew", "kind": 10, "serial": "", "pin": 123456}` (add `"replay": true, "ahead": 0`

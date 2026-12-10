@@ -421,6 +421,8 @@ static const char *air_command(const char *cmd, const char *body)
         memset(text, 0, sizeof text);
     } else if (strcmp(cmd, "airHangUp") == 0) {
         LOCKED(air_set_hang_up(&air, json_bool(body, "on", true)));
+    } else if (strcmp(cmd, "airBurst") == 0) {
+        LOCKED(air_set_burst(&air, json_bool(body, "on", true)));
     } else if (strcmp(cmd, "airForgetBond") == 0) {
         LOCKED(air_forget_bond(&air, json_bool(body, "resetChanges", false)));
     } else if (strcmp(cmd, "airReset") == 0) {

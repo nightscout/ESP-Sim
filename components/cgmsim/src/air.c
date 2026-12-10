@@ -334,6 +334,28 @@ static bool session_over(const air_t *a)
     return a->st.ended || a->io->now(a->io->ctx) - a->st.activated >= AIR_SESSION;
 }
 
+int air_burst_second(const air_state_t *st)
+{
+    unsigned h = 0;
+    for (int i = 0; i < 6; i++) {
+        h = h * 31u + st->addr[i];
+    }
+    return (int)(h % AIR_BURST_PERIOD);
+}
+
+/* Inside this sensor's advertising burst at now (s), or not in burst mode. */
+static bool in_burst(const air_t *a, int64_t now)
+{
+    if (!a->burst) {
+        return true;
+    }
+    int64_t into = (now - air_burst_second(&a->st)) % AIR_BURST_PERIOD;
+    if (into < 0) {
+        into += AIR_BURST_PERIOD;
+    }
+    return into < AIR_BURST_LEN;
+}
+
 void air_init(air_t *a, const air_state_t *st, const air_io_t *io, bool on)
 {
     memset(a, 0, sizeof *a);
@@ -341,6 +363,7 @@ void air_init(air_t *a, const air_state_t *st, const air_io_t *io, bool on)
     a->io = io;
     a->on = on;
     a->hang_up = true;
+    a->burst = true;
     for (int i = 0; i < AIR_CONNS; i++) {
         a->conn[i].info_pos = -1;
     }
@@ -378,8 +401,10 @@ void air_tick(air_t *a)
     } else {
         a->adv_lost_since = 0;
     }
-    /* Advertise whenever there is room for a link: a sensor, not a window. */
-    advertise(a, !a->signal_loss && n_used(a) < (a->st.max_conns ? a->st.max_conns : 1));
+    /* Advertise while there is room for a link: in the sensor's minute burst
+     * (a->burst), or all the time. */
+    bool room = !a->signal_loss && n_used(a) < (a->st.max_conns ? a->st.max_conns : 1);
+    advertise(a, room && in_burst(a, a->io->now(a->io->ctx)));
 }
 
 static void push_record(air_t *a, int c, const air_rec_t *r)
@@ -481,6 +506,29 @@ void air_service(air_t *a)
 
 static uint16_t count_after(const air_t *a, uint32_t last);
 
+/* What an app should show, in words ("123 mg/dL", "below range", ...). */
+static const char *exp_words(const air_replay_exp_t *e, char *out, size_t cap)
+{
+    switch (e->kind) {
+    case AIR_EXP_NUMBER:
+        snprintf(out, cap, "%u mg/dL", (unsigned)e->value);
+        break;
+    case AIR_EXP_BELOW:
+        snprintf(out, cap, "below range");
+        break;
+    case AIR_EXP_ABOVE:
+        snprintf(out, cap, "above range");
+        break;
+    case AIR_EXP_STATE:
+        snprintf(out, cap, "sensor state %u", (unsigned)e->value);
+        break;
+    default:
+        snprintf(out, cap, "no reading");
+        break;
+    }
+    return out;
+}
+
 static void store(air_t *a, uint32_t seq, uint16_t glucose, uint16_t g0)
 {
     air_state_t *st = &a->st;
@@ -540,7 +588,19 @@ void air_add_reading(air_t *a, uint32_t seq, uint16_t glucose)
         g0 = g;
     }
     st->last_seq = seq;
-    logf_(a, "record %u: %u mg/dL as synthetic ADC%s", (unsigned)seq, glucose, st->gap ? " (gap switch: not stored)" : "");
+    if (air_replaying(a)) {
+        air_replay_exp_t e;
+        char w[24];
+        if (air_replay_expected(a->replay_data, seq, &e)) {
+            logf_(a, "record %u: replayed; an app should show %s, calibration %s%s", (unsigned)seq, exp_words(&e, w, sizeof w),
+                  air_cal_name(e.cal), st->gap ? " (gap switch: not stored)" : "");
+        } else {
+            logf_(a, "record %u: replayed (this recording has no expected values)%s", (unsigned)seq,
+                  st->gap ? " (gap switch: not stored)" : "");
+        }
+    } else {
+        logf_(a, "record %u: %u mg/dL as synthetic ADC%s", (unsigned)seq, glucose, st->gap ? " (gap switch: not stored)" : "");
+    }
     save(a);
     /* A held link that asked for records before gets the new one (setting). */
     for (int c = 0; c < AIR_CONNS; c++) {
@@ -1030,6 +1090,17 @@ void air_set_hang_up(air_t *a, bool on)
     logf_(a, "hang up after the records: %s", on ? "on" : "off");
 }
 
+void air_set_burst(air_t *a, bool on)
+{
+    a->burst = on;
+    if (on) {
+        logf_(a, "advertising: a burst of %d s each minute at second %d, as the sensor", AIR_BURST_LEN,
+              air_burst_second(&a->st));
+    } else {
+        logf_(a, "advertising: always (no burst)");
+    }
+}
+
 void air_set_rules(air_t *a, uint8_t device_changes, bool refuse_previous, bool same_repair_counts, uint8_t max_conns)
 {
     a->st.device_changes = device_changes;
@@ -1135,6 +1206,14 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
         guard_esc[g++] = (*s == '"' || *s == '\\') ? '\'' : *s;
     }
     guard_esc[g] = 0;
+    /* The newest record's expected output (AIRRPL2 replays), or null. */
+    char exp_json[112] = "null";
+    air_replay_exp_t e;
+    if (air_replaying(a) && st->n_rec && air_replay_expected(a->replay_data, st->rec[st->n_rec - 1].seq, &e)) {
+        char w[24];
+        snprintf(exp_json, sizeof exp_json, "{\"seq\":%u,\"show\":\"%s\",\"trend\":%d,\"calibration\":\"%s\"}",
+                 (unsigned)st->rec[st->n_rec - 1].seq, exp_words(&e, w, sizeof w), e.trend, air_cal_name(e.cal));
+    }
     int n = snprintf(out, cap,
                      "{\"serial\":\"%s\",\"name\":\"%s\",\"addr\":\"%s\",\"pin\":\"%06u\",\"sw\":\"%u.%u\",\"bonded\":%s,"
                      "\"bondPeer\":\"%s\",\"changesUsed\":%u,\"deviceChanges\":%u,\"previous\":%u,"
@@ -1144,7 +1223,7 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
                      "\"acceptStart\":%s,\"acceptTime\":%s,\"pushHeld\":%s,\"handshakeResult\":%u,"
                      "\"gap\":%s,\"crcError\":%s,\"ended\":%s,\"guardCount\":%u,\"guardLast\":\"%s\","
                      "\"replay\":%s,\"replayAvailable\":%s,\"replayRecords\":%u,\"hangUp\":%s,"
-                     "\"advertising\":%s}",
+                     "\"burst\":%s,\"burstSecond\":%d,\"expected\":%s,\"advertising\":%s}",
                      st->serial, name, addr, (unsigned)st->pin, st->sw / 10, st->sw % 10, st->bonded ? "true" : "false",
                      peer, st->changes_used, st->device_changes, st->n_prev, st->refuse_previous ? "true" : "false",
                      st->same_repair_counts ? "true" : "false", st->max_conns ? st->max_conns : 1, n_used(a),
@@ -1156,7 +1235,7 @@ size_t air_status_json(const air_t *a, char *out, size_t cap)
                      st->handshake_result, st->gap ? "true" : "false", st->crc_error ? "true" : "false",
                      session_over(a) ? "true" : "false", a->guard_count, guard_esc, air_replaying(a) ? "true" : "false",
                      a->replay_data ? "true" : "false", a->replay_data ? (unsigned)a->replay_data->count : 0u,
-                     a->hang_up ? "true" : "false",
+                     a->hang_up ? "true" : "false", a->burst ? "true" : "false", air_burst_second(st), exp_json,
                      (a->io->adv_active ? a->io->adv_active(a->io->ctx) : a->advertising) ? "true" : "false");
     return n < 0 || (size_t)n >= cap ? 0 : (size_t)n;
 }
