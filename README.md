@@ -283,6 +283,36 @@ with the AP address `192.168.4.1`, so any name the phone asks for lands on the
 board; other query types get a NOERROR/no-record answer. It starts and stops
 with the access point.
 
+## One link per phone
+
+The board is one radio playing two devices, the pump and the CGM. Its
+Bluetooth controller (ESP32-S3; a RivieraWaves link layer in ROM) takes **one
+link per central device**, across both advertising sets: while a phone is
+linked to the simulated pump it cannot link to the simulated CGM, and the
+other way round. The controller drops that phone's second connect without a
+trace; the phone sees the connect time out (Android: status 147 or 133,
+HCI 0x3E, "failed to establish"), and the board's log shows nothing. No host
+setting changes this. Two different centrals (a phone on the pump and a watch
+on the CGM) are not affected, and real devices, which are two radios, never do
+this.
+
+**For driver and app authors** testing one phone against both sims on one
+board:
+
+1. Close one link before connecting to the other: `disconnect()`, **wait for
+   the disconnect callback**, then `close()`, and only then connect to the other
+   device. Android keeps a link up for a while after an app has released it, and
+   while it is up the board cannot take the phone's other connect.
+2. Retry a failed connect once after about 0.5 s.
+
+Or use two boards, one as the pump and one as the CGM.
+
+What the board does to help: the CareSens Air hangs up about 300 ms after its
+records have gone out (a panel setting, on by default); every advertising set
+that is wanted and has nothing connected is started again if it goes off (a
+link that never came up, or a pairing that stops all sets); and each set's
+start and stop is logged with its device and address.
+
 ## Differences from the Go simulator
 
 - **Deactivating** the pod from the app makes the board a new, unpaired pod.
@@ -470,6 +500,16 @@ plus the serial's last 4 characters, from a random address of its own. The
 serial is made up (`ZZSIM` and 7 digits unless you type one) and is not a real
 sensor's; the 6-digit PIN is random unless you set it. The panel shows both.
 
+Like a real sensor, it advertises in a **burst once a minute**: about 5
+seconds, at the same second of every minute (fixed per simulated sensor, shown
+in the panel), and not at all while a link is up. A real sensor did this on
+the bench (a worn sensor scanned from a Mac for 45 minutes: a 4.2-4.9 s
+connectable burst each minute, within a quarter of a second of the same
+second). An app that connects only when it likes will miss most bursts, as it
+would with the real sensor. The sim's clock ticks once a second, so its burst
+edges are a second apart, not a quarter of one. Untick *Advertise as the
+sensor* to advertise whenever there is room for a link, as before.
+
 The protocol follows [Juggluco](https://github.com/j-kaltes/Juggluco)'s open
 code (GPL-3.0-or-later: `AirGattCallback.java` and `air/{air.hpp,java.cpp}`),
 which is the app side; the simulator is its mirror. Nothing here was compared
@@ -555,6 +595,16 @@ AIR_REPLAY_DIR=/path/to/folder idf.py reconfigure build
 Then the panel offers *Replay the built-in recording* when starting a new Air,
 optionally started up to 143 records (12 hours) ago, so that the first records
 are there at once. Without `AIR_REPLAY_DIR` the build and the Air are as above.
+
+A version 2 recording (`AIRRPL2`) also says, for each record, what an app's
+calculation should show (a number, below or above range, a sensor state, or no
+reading; the trend; and whether a fingerstick calibration may be offered for
+it). The panel's *An app should show* line and the log give the newest one, so
+a bench run can be compared with the app record by record. A calibration
+itself is not simulated: it is a blood glucose the person enters in the app and
+the app's calculation uses; nothing of it is sent to the sensor. The synthetic
+values (no recording) come from a made-up mapping, not the sensor's own
+calculation, so an app's numbers will not match the panel's glucose then.
 
 Its JSON API is the CGM's (`GET /cgm/status`, `POST /cgm/command`):
 `{"command": "cgmNew", "kind": 10, "serial": "", "pin": 123456}` (add `"replay": true, "ahead": 0`

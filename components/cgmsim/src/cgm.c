@@ -167,6 +167,55 @@ static void random_chars(char *out, size_t n)
     out[n] = 0;
 }
 
+/* G6 sensor codes and the calibration values each stands for, as published
+ * (xDrip+'s G6CalibrationParameters; the same table as rockit's dexcom-g6
+ * SensorCode). Two codes share each pair of values. */
+static const struct {
+    char code[5];
+    uint16_t a, b;
+} G6_CODES[] = {
+    {"5915", 3100, 3600}, {"9759", 3100, 3600}, {"5917", 3000, 3500}, {"9357", 3000, 3500},
+    {"5931", 2900, 3400}, {"9137", 2900, 3400}, {"5937", 2800, 3300}, {"7197", 2800, 3300},
+    {"5951", 3100, 3500}, {"9517", 3100, 3500}, {"5955", 3000, 3400}, {"9179", 3000, 3400},
+    {"7171", 2700, 3300}, {"7539", 2700, 3300}, {"9117", 2700, 3200}, {"7135", 2700, 3200},
+    {"9159", 2600, 3200}, {"5397", 2600, 3200}, {"9311", 2600, 3100}, {"5391", 2600, 3100},
+    {"9371", 2500, 3100}, {"5375", 2500, 3100}, {"9515", 2500, 3000}, {"5795", 2500, 3000},
+    {"9551", 2400, 3000}, {"5317", 2400, 3000}, {"9577", 2400, 2900}, {"5177", 2400, 2900},
+    {"9713", 2300, 2900}, {"5171", 2300, 2900},
+};
+#define G6_N_CODES (sizeof G6_CODES / sizeof G6_CODES[0])
+#define G6_CAL_EVERY (24 * 3600) /* no code: a calibration a day after the first two */
+
+bool cgm_g6_code_values(const char *code, uint16_t *a, uint16_t *b)
+{
+    for (size_t i = 0; i < G6_N_CODES; i++) {
+        if (strncmp(code, G6_CODES[i].code, 4) == 0 && strlen(code) == 4) {
+            *a = G6_CODES[i].a;
+            *b = G6_CODES[i].b;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool g6_known_values(uint16_t a, uint16_t b)
+{
+    for (size_t i = 0; i < G6_N_CODES; i++) {
+        if (G6_CODES[i].a == a && G6_CODES[i].b == b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The next sensor's printed code: one of the published codes, at random. */
+static void g6_new_code(cgm_state_t *st)
+{
+    uint8_t r;
+    dash_random(&r, 1);
+    memcpy(st->code, G6_CODES[r % G6_N_CODES].code, 5);
+}
+
 void cgm_state_fresh(cgm_state_t *st, cgm_kind_t kind, const char *id, int64_t now)
 {
     memset(st, 0, sizeof *st);
@@ -191,6 +240,9 @@ void cgm_state_fresh(cgm_state_t *st, cgm_kind_t kind, const char *id, int64_t n
     st->session_start = now;
     /* The Air sends raw values from the start: the app's algorithm does its own warm-up. */
     st->warmup_done = now + (kind == CGM_G6 ? G6_WARMUP : kind == CGM_AIR ? 0 : G7_WARMUP);
+    if (kind == CGM_G6) {
+        g6_new_code(st);
+    }
     st->glucose = 120;
     st->isf = 45;
     st->icr = 10;
@@ -209,7 +261,22 @@ uint8_t cgm_current_state(const cgm_state_t *st, int64_t now)
     } else if (now - st->activated >= (st->kind == CGM_AIR ? AIR_SESSION_S : G7_SESSION)) {
         return CGM_STATE_G7_SESSION_ENDED;
     }
-    return now < st->warmup_done ? CGM_STATE_WARMUP : CGM_STATE_OK;
+    if (now < st->warmup_done) {
+        return CGM_STATE_WARMUP;
+    }
+    if (st->kind == CGM_G6 && st->start_mode == CGM_G6_START_NO_CODE) {
+        /* Started without a code: two calibrations, then one a day. */
+        if (st->initial_cals >= 2) {
+            return CGM_STATE_G6_FIRST_CALIBRATION;
+        }
+        if (st->initial_cals == 1) {
+            return CGM_STATE_G6_SECOND_CALIBRATION;
+        }
+        if (now - (int64_t)st->calibration_t >= G6_CAL_EVERY) {
+            return CGM_STATE_G6_NEEDS_CALIBRATION;
+        }
+    }
+    return CGM_STATE_OK;
 }
 
 /* ---- messages ---------------------------------------------------------------- */
@@ -365,7 +432,7 @@ static void make_reading(cgm_t *c, uint32_t n, int64_t now)
         }
         r.trend = (int8_t)(trend > 80 ? 80 : trend < -80 ? -80 : trend);
     }
-    if (r.state == CGM_STATE_OK) {
+    if (r.state == CGM_STATE_OK || r.state == CGM_STATE_G6_NEEDS_CALIBRATION) {
         r.glucose = st->glucose;
         if (st->pattern == CGM_PATTERN_MANUAL && st->trend != 0) {
             /* A sine wave round the set value whose steepest slope is the set
@@ -400,6 +467,9 @@ void cgm_init(cgm_t *c, const cgm_state_t *st, const cgm_io_t *io)
     memset(c, 0, sizeof *c);
     c->st = *st;
     c->io = io;
+    if (c->st.kind == CGM_G6 && !c->st.code[0]) {
+        g6_new_code(&c->st); /* saved before sensor codes were simulated */
+    }
     /* After a restart, offer an unsent reading at once. */
     c->window_end = io->now(io->ctx) + WINDOW;
     c->wave_t0 = -1;
@@ -683,14 +753,20 @@ void cgm_on_subscribe(cgm_t *c, cgm_chr_t chr, bool on)
     }
 }
 
-static void session_reply(cgm_t *c, uint8_t op, uint32_t requested, int64_t now)
+static void session_reply_info(cgm_t *c, uint8_t op, uint8_t info, uint32_t requested, int64_t now)
 {
-    /* 27|29 status received requested(4) sessionStart(4) transmitterTime(4) crc */
-    uint8_t m[17] = {op, 0x00, 0x01};
+    /* 27|29 status info requested(4) sessionStart(4) transmitterTime(4) crc. info: 01 done,
+     * 03 invalid (rockit dexcom-g6 StartInfo). */
+    uint8_t m[17] = {op, 0x00, info};
     put32(m + 3, requested);
     put32(m + 7, c->st.session_start ? tx_time(&c->st, c->st.session_start) : 0xffffffff);
     put32(m + 11, tx_time(&c->st, now));
     send(c, CGM_CHR_CONTROL, m, with_crc(m, 15));
+}
+
+static void session_reply(cgm_t *c, uint8_t op, uint32_t requested, int64_t now)
+{
+    session_reply_info(c, op, 0x01, requested, now);
 }
 
 static void g6_control(cgm_t *c, const uint8_t *p, size_t n, int64_t now)
@@ -717,37 +793,76 @@ static void g6_control(cgm_t *c, const uint8_t *p, size_t n, int64_t now)
         send(c, CGM_CHR_CONTROL, m, with_crc(m, 17));
         break;
     }
-    case 0x26: /* start sensor: startTime(4) secondsSince1970(4) */
+    case 0x26: /* start sensor: startTime(4) secondsSince1970(4) [a(2) b(2) 00 00: the sensor code's values] */
         if (n >= 5) {
             uint32_t start = get32(p + 1);
+            /* n counts the CRC: 11 without a code, 17 with one. */
+            bool coded = n >= 15;
+            uint16_t a = coded ? (uint16_t)(p[9] | p[10] << 8) : 0;
+            uint16_t b = coded ? (uint16_t)(p[11] | p[12] << 8) : 0;
+            if (coded && !g6_known_values(a, b)) {
+                /* Values no sensor code stands for: not started. */
+                logf_(c, "sensor start refused: calibration values %u/%u are no sensor code's", a, b);
+                session_reply_info(c, 0x27, 0x03, start, now);
+                break;
+            }
             st->session_start = st->activated + start;
             st->warmup_done = st->session_start + g6_warmup(st);
             st->forced_state = 0;
+            st->start_mode = coded ? CGM_G6_START_CODE : CGM_G6_START_NO_CODE;
+            st->initial_cals = coded ? 0 : 2;
+            st->code_a = a;
+            st->code_b = b;
+            st->calibration = 0;
+            st->calibration_t = 0;
+            uint16_t ca = 0, cb = 0;
+            if (!coded) {
+                logf_(c, "sensor session started without a code: two calibrations after warm-up");
+            } else if (cgm_g6_code_values(st->code, &ca, &cb) && ca == a && cb == b) {
+                logf_(c, "sensor session started with this sensor's code %s", st->code);
+            } else {
+                logf_(c, "sensor session started with another sensor's code (values %u/%u; this sensor's is %s)", a,
+                      b, st->code);
+            }
             save(c);
-            logf_(c, "sensor session started");
             session_reply(c, 0x27, start, now);
         }
         break;
     case 0x28: /* stop sensor: stopTime(4) */
         if (n >= 5) {
             st->session_start = 0;
+            g6_new_code(st); /* the next sensor, with its own code */
             save(c);
-            logf_(c, "sensor session stopped");
+            logf_(c, "sensor session stopped; the next sensor's code is %s", st->code);
             session_reply(c, 0x29, get32(p + 1), now);
         }
         break;
-    case 0x34: /* calibrate: glucose(2) time(4) */
+    case 0x34: /* calibrate: glucose(2) time(4); 35 status result crc */
         if (n >= 7) {
-            st->calibration = (uint16_t)(p[1] | p[2] << 8);
-            st->calibration_t = (uint32_t)(st->activated + get32(p + 3));
-            if (st->calibration >= 40 && st->calibration <= 400) {
-                st->glucose = st->calibration;
+            uint16_t g = (uint16_t)(p[1] | p[2] << 8);
+            uint8_t state = cgm_current_state(st, now);
+            uint8_t result;
+            if (state == CGM_STATE_STOPPED) {
+                result = 0x0B; /* the sensor is stopped */
+            } else if (state == CGM_STATE_WARMUP) {
+                result = 0x0E; /* not ready to calibrate */
+            } else if (g < 40 || g > 400) {
+                result = 0x08; /* rejected */
+            } else {
+                st->calibration = g;
+                st->calibration_t = (uint32_t)(st->activated + get32(p + 3));
+                st->glucose = g;
+                if (st->start_mode == CGM_G6_START_NO_CODE && st->initial_cals) {
+                    st->initial_cals--;
+                }
+                /* 0x06: accepted, the second initial calibration still needed. */
+                result = st->start_mode == CGM_G6_START_NO_CODE && st->initial_cals == 1 ? 0x06 : 0x00;
+                save(c);
             }
-            save(c);
-            logf_(c, "calibrated to %u mg/dL", st->calibration);
+            logf_(c, "calibration %u mg/dL: result 0x%02x", g, result);
             m[0] = 0x35;
             m[1] = 0x00;
-            m[2] = 0x00;
+            m[2] = result;
             send(c, CGM_CHR_CONTROL, m, with_crc(m, 3));
         }
         break;
@@ -1077,11 +1192,13 @@ size_t cgm_status_json(cgm_t *c, char *out, size_t cap)
     int n = snprintf(out, cap,
                      "{\"kind\":%u,\"name\":\"%s\",\"id\":\"%s\",\"glucose\":%u,\"trend\":%d,\"state\":%u,"
                      "\"forcedState\":%u,\"signalLoss\":%s,\"activated\":%lld,\"sessionStart\":%lld,"
-                     "\"warmupDone\":%lld,\"connected\":%s,\"advertising\":%s,\"nextReading\":%lld,\"now\":%lld",
+                     "\"warmupDone\":%lld,\"connected\":%s,\"advertising\":%s,\"nextReading\":%lld,\"now\":%lld,"
+                     "\"sensorCode\":\"%s\",\"startMode\":%u,\"calsNeeded\":%u",
                      st->kind, name, st->id, st->glucose, st->trend, cgm_current_state(st, now), st->forced_state,
                      st->signal_loss ? "true" : "false", (long long)st->activated, (long long)st->session_start,
                      (long long)st->warmup_done, c->connected ? "true" : "false", c->advertising ? "true" : "false",
-                     (long long)(st->activated + (int64_t)st->next_n * CGM_READING_INTERVAL), (long long)now);
+                     (long long)(st->activated + (int64_t)st->next_n * CGM_READING_INTERVAL), (long long)now,
+                     st->kind == CGM_G6 ? st->code : "", st->start_mode, st->initial_cals);
     if (n < 0 || (size_t)n >= cap) {
         return 0;
     }

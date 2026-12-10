@@ -57,6 +57,14 @@ bonds: bond_tests
 bond_tests: test_bonds.c ../../main/bond_half.c ../../main/bond_half.h test.h
 	$(CC) $(BONDS_CFLAGS) -o $@ test_bonds.c ../../main/bond_half.c
 
+# Keeping advertising sets on air (main/adv_watch.c): pure C, plain cc.
+#   make -C test/host radio
+radio: radio_tests
+	./radio_tests
+
+radio_tests: test_radio.c ../../main/adv_watch.c ../../main/adv_watch.h test.h
+	$(CC) $(BONDS_CFLAGS) -o $@ test_radio.c ../../main/adv_watch.c
+
 # The captive-portal decision: portable C and no mbedTLS, so plain cc.
 #   make -C test/host portal
 PORTAL_CFLAGS := -O1 -g -fsanitize=address,undefined -std=c11 -D_DEFAULT_SOURCE $(WARN) -I$(PORTAL)/include -I.
@@ -96,6 +104,6 @@ $(OUT)/libmbedcrypto.a: $(MBED_OBJS)
 	ar rcs $@ $^
 
 clean:
-	rm -f dash_tests medtrum_tests draw_tests serial_tests portal_tests dns_tests bond_tests screen_tests
+	rm -f dash_tests medtrum_tests draw_tests serial_tests portal_tests dns_tests bond_tests radio_tests screen_tests
 
-.PHONY: test medtrum portal dns bonds screen clean
+.PHONY: test medtrum portal dns bonds radio screen clean

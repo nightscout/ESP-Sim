@@ -5,5 +5,7 @@ portal_tests
 dns_tests
 bond_tests
 bond_tests.dSYM/
+radio_tests
+radio_tests.dSYM/
 screen_tests
 screen_tests.dSYM/

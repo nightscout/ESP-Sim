@@ -65,6 +65,7 @@ static inline bool air_chr_secure(air_chr_t c)
 #define AIR_PREVIOUS 4       /* earlier bond holders remembered for "switching back fails" */
 #define AIR_SESSION (15 * 86400)
 #define AIR_STATE_VERSION 2 /* 2: the replay flag */
+#define AIR_HANG_UP_TICKS 3 /* air_service calls (100 ms each on the board) of quiet after the records */
 
 /* The synthetic glucose-to-ADC mapping (NOT the vendor's): adc = BASE + PER * mg/dL. */
 #define AIR_ADC_BASE 1000
@@ -172,6 +173,9 @@ typedef struct {
     int16_t info_pos;  /* sensor info being sent: next byte, -1 none */
     uint16_t send_left;
     uint32_t send_after; /* records with a greater seq are sent */
+    int64_t last_rx;     /* the central's last write */
+    int64_t done_at;     /* its records went out (or there were none), 0 not yet */
+    uint8_t quiet;       /* air_service calls since then with nothing from the central */
 } air_conn_t;
 
 typedef struct {
@@ -187,10 +191,29 @@ typedef struct {
     uint16_t guard_count;
     char guard_last[80];
     int64_t adv_lost_since; /* the radio stopped advertising without a connect event: since then */
+    /* Hang up ~300 ms after the records went out with the central quiet
+     * (default on): bench 2026-12-06, a phone that had released the Air kept
+     * its link up until the sim hung up, and its pump connect in that gap
+     * was dropped. The board is one radio: its controller takes one
+     * link per phone, so while a phone holds the Air's link it cannot reach
+     * the board's pump. A real Air is a radio of its own. */
+    bool hang_up;
+    /* Advertise as the sensor does (default on): one connectable burst of
+     * AIR_BURST_LEN s each minute, at the same second (air_burst_second),
+     * and none while a link is up. Bench 2026-12-07 (rockit driver package
+     * AIR-FIRST-READING): a worn sensor, scanned for 45 minutes, advertised
+     * once a minute for 4.2-4.9 s, starting within +/-0.25 s of the same
+     * second. Off: advertise whenever there is room for a link (as before). */
+    bool burst;
     air_bond_t last_bond;
     int64_t last_bond_t;
     const air_replay_t *replay_data; /* built into the firmware, or NULL */
 } air_t;
+
+/* The sensor's advertising burst: every AIR_BURST_PERIOD s, AIR_BURST_LEN s
+ * long (measured 4.2-4.9 s; the sim's tick is 1 s, so its burst is 5 ticks). */
+#define AIR_BURST_PERIOD 60
+#define AIR_BURST_LEN 5
 
 #define AIR_KEY_NONE 0    /* no C0 01 yet */
 #define AIR_KEY_PASSED 1
@@ -236,6 +259,12 @@ void air_set_pin(air_t *a, uint32_t pin);
 void air_set_switches(air_t *a, bool gap, bool crc_error, bool ended);
 void air_set_rules(air_t *a, uint8_t device_changes, bool refuse_previous, bool same_repair_counts, uint8_t max_conns);
 void air_set_behaviour(air_t *a, uint8_t sw, uint8_t accept, bool push_held, uint8_t handshake_result);
+void air_set_hang_up(air_t *a, bool on);
+/* Advertise in a burst once a minute, as the sensor does (on), or always. */
+void air_set_burst(air_t *a, bool on);
+/* The second of the minute (0-59) this sensor's burst starts at: fixed per
+ * sensor, from its address. */
+int air_burst_second(const air_state_t *st);
 void air_forget_bond(air_t *a, bool reset_changes); /* the slot empties (and the counter, if asked) */
 /* The recorded session this firmware carries (NULL: none). */
 void air_set_replay_data(air_t *a, const air_replay_t *r);

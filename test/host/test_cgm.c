@@ -417,11 +417,13 @@ static void test_g6_active(void)
     CHECK(fk.sent[3].p[0] == 0x4b && fk.sent[3].n == 19);
     CHECK(c.sent_glucose);
 
-    /* Calibrate to 110: the calibration data says so. */
+    /* Calibrate to 110 once warmed up: the calibration data says so. */
+    cgm_skip_warmup(&c);
     clear_sent();
     uint8_t cal[7] = {0x34, 110, 0, 20, 0, 0, 0};
     send_cmd(&c, cal, 7);
     CHECK(fk.n_sent == 1 && fk.sent[0].p[0] == 0x35 && fk.sent[0].n == 5 && crc_ok(fk.sent[0].p, 5));
+    CHECK(fk.sent[0].p[2] == 0x06); /* started without a code: the second calibration still needed */
     send_cmd(&c, (const uint8_t *)"\x32", 1);
     CHECK(fk.n_sent == 2 && le16(fk.sent[1].p + 11) == 110 && le32(fk.sent[1].p + 13) == 20);
 
@@ -445,6 +447,92 @@ static void test_g6_active(void)
     int d = fk.disconnects;
     cgm_on_write(&c, CGM_CHR_CONTROL, (const uint8_t *)"\x09", 1);
     CHECK(fk.disconnects == d + 1);
+}
+
+/* ---- G6 sensor codes: with a code, factory calibrated; without, two calibrations ---- */
+
+/* A start at transmitter time `t`, with the code's values or none. */
+static void g6_start(cgm_t *c, uint32_t t, const char *code)
+{
+    uint8_t m[15] = {0x26};
+    m[1] = (uint8_t)t;
+    m[2] = (uint8_t)(t >> 8);
+    m[3] = (uint8_t)(t >> 16);
+    m[4] = (uint8_t)(t >> 24);
+    uint16_t a = 0, b = 0;
+    if (code && !cgm_g6_code_values(code, &a, &b)) {
+        a = 1234; /* no code's values */
+        b = 5678;
+    }
+    m[9] = (uint8_t)a;
+    m[10] = (uint8_t)(a >> 8);
+    m[11] = (uint8_t)b;
+    m[12] = (uint8_t)(b >> 8);
+    send_cmd(c, m, code ? 15 : 9);
+}
+
+static uint8_t g6_calibrate(cgm_t *c, uint16_t g)
+{
+    clear_sent();
+    uint8_t cal[7] = {0x34, (uint8_t)g, (uint8_t)(g >> 8)};
+    uint32_t t = (uint32_t)(fk.now - c->st.activated);
+    memcpy(cal + 3, &t, 4);
+    send_cmd(c, cal, 7);
+    return fk.n_sent == 1 && fk.sent[0].p[0] == 0x35 ? fk.sent[0].p[2] : 0xff;
+}
+
+static void test_g6_codes(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "8G1234", fk.now);
+    /* A new sensor carries one of the published codes. */
+    uint16_t a, b;
+    CHECK(strlen(st.code) == 4 && cgm_g6_code_values(st.code, &a, &b));
+    CHECK(cgm_g6_code_values("5915", &a, &b) && a == 3100 && b == 3600);
+    CHECK(!cgm_g6_code_values("1234", &a, &b) && !cgm_g6_code_values("0000", &a, &b));
+    cgm_init(&c, &st, &fio);
+    connect(&c);
+
+    /* Values no code stands for: refused (info 03), no session. */
+    send_cmd(&c, (const uint8_t *)"\x28\x01\0\0\0", 5);
+    clear_sent();
+    g6_start(&c, 10, "1234");
+    CHECK(fk.n_sent == 1 && fk.sent[0].p[0] == 0x27 && fk.sent[0].p[2] == 0x03 && crc_ok(fk.sent[0].p, 17));
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_STOPPED);
+
+    /* With this sensor's code: warm-up, then readings with no calibration. */
+    char code[5];
+    memcpy(code, c.st.code, 5);
+    clear_sent();
+    g6_start(&c, 20, code);
+    CHECK(fk.n_sent == 1 && fk.sent[0].p[2] == 0x01 && c.st.start_mode == CGM_G6_START_CODE);
+    CHECK(g6_calibrate(&c, 120) == 0x0E); /* warming up: not ready */
+    cgm_skip_warmup(&c);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
+
+    /* Stopped: the next sensor has a code, and a calibration is refused. */
+    send_cmd(&c, (const uint8_t *)"\x28\x30\0\0\0", 5);
+    CHECK(strlen(c.st.code) == 4 && g6_calibrate(&c, 120) == 0x0B);
+
+    /* Without a code: after warm-up, first then second calibration, then readings. */
+    fk.now += 600;
+    g6_start(&c, (uint32_t)(fk.now - c.st.activated), NULL);
+    CHECK(c.st.start_mode == CGM_G6_START_NO_CODE);
+    cgm_skip_warmup(&c);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_FIRST_CALIBRATION);
+    CHECK(g6_calibrate(&c, 20) == 0x08); /* out of range: rejected, still needs the first */
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_FIRST_CALIBRATION);
+    CHECK(g6_calibrate(&c, 130) == 0x06);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_SECOND_CALIBRATION);
+    CHECK(g6_calibrate(&c, 128) == 0x00);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
+    /* A day on: a calibration is due (readings still shown), and one clears it. */
+    fk.now += 24 * 3600;
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_NEEDS_CALIBRATION);
+    CHECK(g6_calibrate(&c, 110) == 0x00 && cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
 }
 
 /* ---- G6 slots: the phone app and a watch in the same window ---------------------- */
@@ -1028,6 +1116,7 @@ void test_cgm_all(void)
     test_g7();
     test_g6_passive();
     test_g6_active();
+    test_g6_codes();
     test_g6_slots();
     test_g6_force();
     test_g6_bounce_loop();

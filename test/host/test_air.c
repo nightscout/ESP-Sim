@@ -31,6 +31,7 @@ typedef struct {
     } sent[MAX_SENT];
     int n_sent;
     bool advertising;
+    bool wanted; /* what the Air last asked the radio for (the board's cgm_adv_on) */
     char adv_name[16];
     int disconnects[AIR_CONNS];
     int forgets;
@@ -63,6 +64,7 @@ static void a_advertise(void *ctx, bool on, const char *name, const uint8_t addr
 {
     adv_starts += on;
     af.advertising = on;
+    af.wanted = on;
     snprintf(af.adv_name, sizeof af.adv_name, "%s", name);
 }
 static void a_forget(void *ctx, const air_peer_t *p)
@@ -102,6 +104,8 @@ static void fresh(void)
     air_state_t st;
     air_state_fresh(&st, SERIAL, 123456, af.now);
     air_init(&A, &st, &aio, true);
+    A.hang_up = false; /* the default is on: test_hang_up tests it; here links are held */
+    A.burst = false;   /* the default is on: test_burst tests it; here it always advertises */
     disc_target = &A;
 }
 
@@ -355,6 +359,65 @@ static void test_advertising_recovers(void)
     CHECK(adv_starts == 0);
 }
 
+/* Advertising as the sensor does: one 5 s burst a minute at the sensor's own
+ * second, none while a link is up, and always when the burst is off. */
+static void test_burst(void)
+{
+    fresh();
+    CHECK(A.burst == false);
+    air_state_t st;
+    air_state_fresh(&st, SERIAL, 123456, af.now);
+    air_init(&A, &st, &aio, true);
+    A.hang_up = false;
+    CHECK(A.burst); /* the default */
+    int sec = air_burst_second(&A.st);
+    CHECK(sec >= 0 && sec < AIR_BURST_PERIOD);
+    CHECK(air_burst_second(&st) == sec); /* fixed per sensor */
+    /* Start just after a burst: two minutes give two bursts of 5 ticks. */
+    af.now = 1700000040 - (1700000040 % 60) + sec + AIR_BURST_LEN;
+    int on_ticks = 0, starts = 0;
+    bool was = false;
+    for (int i = 0; i < 2 * AIR_BURST_PERIOD; i++) {
+        air_tick(&A);
+        if (af.advertising) {
+            on_ticks++;
+            CHECK(((af.now - sec) % AIR_BURST_PERIOD) < AIR_BURST_LEN);
+        }
+        starts += af.advertising && !was;
+        was = af.advertising;
+        af.now++;
+    }
+    CHECK(on_ticks == 2 * AIR_BURST_LEN);
+    CHECK(starts == 2);
+    /* A link that comes up in a burst: no advertising until it ends. */
+    while (!af.advertising) {
+        af.now++;
+        air_tick(&A);
+    }
+    CHECK(connect_from(0, &PHONE));
+    /* Bench 2026-12-10: the Air forgot to tell the radio, which still
+     * wanted its set and started it again 3 s into the link. */
+    CHECK(!af.wanted);
+    for (int i = 0; i < 2 * AIR_BURST_PERIOD; i++) {
+        af.now++;
+        air_tick(&A);
+        CHECK(!af.advertising && !af.wanted);
+    }
+    air_on_disconnect(&A, 0);
+    /* Off: always on air while there is room. */
+    air_set_burst(&A, false);
+    for (int i = 0; i < AIR_BURST_PERIOD; i++) {
+        af.now++;
+        air_tick(&A);
+        CHECK(af.advertising);
+    }
+    /* The status says so. */
+    char out[2048];
+    CHECK(air_status_json(&A, out, sizeof out) > 0);
+    CHECK(strstr(out, "\"burst\":false") != NULL);
+    CHECK(strstr(out, "\"burstSecond\":") != NULL);
+}
+
 static void test_connections(void)
 {
     fresh();
@@ -474,6 +537,11 @@ static void test_guard(void)
     CHECK(strstr(A.guard_last, "EE 01") != NULL);
     char js[1400];
     CHECK(air_status_json(&A, js, sizeof js) > 0 && strstr(js, "\"guardCount\":6") != NULL);
+    /* The address it advertises from, as a phone shows it (most significant first). */
+    char want[40];
+    snprintf(want, sizeof want, "\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\"", A.st.addr[5], A.st.addr[4],
+             A.st.addr[3], A.st.addr[2], A.st.addr[1], A.st.addr[0]);
+    CHECK(strstr(js, want) != NULL);
 }
 
 static void test_sensor_info(void)
@@ -645,6 +713,77 @@ static void test_ended_and_reset(void)
     CHECK(pair(0, &PHONE) == AIR_BOND_FIRST && A.st.changes_used == 0); /* the same phone pairs afresh */
 }
 
+/* The board is one radio: its controller takes one link per phone, so the
+ * sim hangs up ~300 ms (3 air_service calls) after the records, leaving the
+ * phone free for the pump (bench 2026-12-06: a released Air link stayed up
+ * until the sim hung up, and the pump connect in that gap was dropped). */
+static void svc(int n)
+{
+    for (int i = 0; i < n; i++) {
+        air_service(&A);
+    }
+}
+
+static void test_hang_up(void)
+{
+    bonded();
+    A.hang_up = true;
+    add_readings(1, 3, 120);
+    clear();
+    write(0, AIR_CHR_RECORDS, "c40101000000");
+    write(0, AIR_CHR_RECORDS, "c501");
+    svc(1); /* the two records go out */
+    uint32_t seqs[4];
+    CHECK(records_sent(seqs, 4) == 2 && A.conn[0].used);
+    svc(AIR_HANG_UP_TICKS - 1);
+    CHECK(A.conn[0].used); /* time for the last notification */
+    svc(1);
+    CHECK(!A.conn[0].used);
+
+    /* Not while the central is still writing. */
+    bonded();
+    A.hang_up = true;
+    add_readings(1, 2, 120);
+    write(0, AIR_CHR_RECORDS, "c40100000000");
+    write(0, AIR_CHR_RECORDS, "c501");
+    svc(2);
+    write(0, AIR_CHR_CONTROL, "c001"); /* it asks for something more */
+    svc(AIR_HANG_UP_TICKS - 1);
+    CHECK(A.conn[0].used);
+    svc(1);
+    CHECK(!A.conn[0].used);
+
+    /* Nothing to send: done at the count. */
+    bonded();
+    A.hang_up = true;
+    write(0, AIR_CHR_RECORDS, "c40100000000");
+    svc(AIR_HANG_UP_TICKS);
+    CHECK(!A.conn[0].used);
+
+    /* Not before the records: the info, the handshake. */
+    bonded();
+    A.hang_up = true;
+    write(0, AIR_CHR_CONTROL, "c201");
+    svc(50);
+    CHECK(A.conn[0].used);
+
+    /* Off by the setting, and off for a held link that gets records pushed. */
+    bonded();
+    A.hang_up = false;
+    write(0, AIR_CHR_RECORDS, "c40100000000");
+    svc(20);
+    CHECK(A.conn[0].used);
+    air_set_hang_up(&A, true);
+    air_set_behaviour(&A, 15, AIR_ACCEPT_START | AIR_ACCEPT_TIME, true, 0);
+    svc(20);
+    CHECK(A.conn[0].used);
+
+    /* The status says what the radio is really doing, and the setting. */
+    char js[1400];
+    air_set_behaviour(&A, 15, AIR_ACCEPT_START | AIR_ACCEPT_TIME, false, 0);
+    CHECK(air_status_json(&A, js, sizeof js) > 0 && strstr(js, "\"hangUp\":true") && strstr(js, "\"advertising\":"));
+}
+
 static void test_push_held(void)
 {
     bonded();
@@ -731,6 +870,33 @@ static void test_replay_loader(void)
     rp_file[0] = 'A';
     put_le(rp_file + 24, 800, 2); /* more info than the C2 body holds */
     CHECK(!air_replay_open(&r, rp_file, n));
+    /* A version 1 recording has no expected values. */
+    n = make_recording();
+    CHECK(air_replay_open(&r, rp_file, n) && r.expected == NULL);
+    air_replay_exp_t e;
+    CHECK(!air_replay_expected(&r, 1, &e));
+    /* Version 2: the same, then 6 bytes per record of what an app should show. */
+    static uint8_t v2[sizeof rp_file + RP_COUNT * AIR_REPLAY_EXPECTED];
+    memcpy(v2, rp_file, n);
+    memcpy(v2, AIR_REPLAY_MAGIC2, 8);
+    for (uint32_t k = 1; k <= RP_COUNT; k++) {
+        uint8_t *x = v2 + n + (k - 1) * AIR_REPLAY_EXPECTED;
+        x[0] = k == 2 ? AIR_EXP_ABOVE : AIR_EXP_NUMBER;
+        put_le(x + 1, 100 + k, 2);
+        x[3] = (uint8_t)(int8_t)-2;
+        x[4] = k == 1 ? AIR_CAL_WARM_UP : AIR_CAL_ALLOWED;
+        x[5] = 0;
+    }
+    size_t n2 = n + RP_COUNT * AIR_REPLAY_EXPECTED;
+    CHECK(air_replay_open(&r, v2, n2) && r.expected != NULL && r.count == RP_COUNT);
+    CHECK(air_replay_record(&r, RP_COUNT, &rec) && rec.adc[29] == RP_COUNT * 10 + 29);
+    CHECK(air_replay_expected(&r, 1, &e) && e.kind == AIR_EXP_NUMBER && e.value == 101 && e.trend == -2 &&
+          e.cal == AIR_CAL_WARM_UP);
+    CHECK(air_replay_expected(&r, 2, &e) && e.kind == AIR_EXP_ABOVE && e.cal == AIR_CAL_ALLOWED);
+    CHECK(!air_replay_expected(&r, 0, &e) && !air_replay_expected(&r, RP_COUNT + 1, &e));
+    CHECK(!air_replay_open(&r, v2, n2 - 1)); /* the expected block cut short */
+    CHECK(!air_replay_open(&r, v2, n));      /* a version 2 header with no expected block */
+    CHECK(strcmp(air_cal_name(AIR_CAL_NOT_STEADY), "not now: not steady") == 0);
 }
 
 static void test_replay(void)
@@ -835,6 +1001,8 @@ void test_air_all(void)
     test_bond_rules();
     test_connections();
     test_advertising_recovers();
+    test_burst();
+    test_hang_up();
     test_handshake();
     test_app_info();
     test_start_and_time();

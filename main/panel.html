@@ -153,6 +153,8 @@
           <select id="cgmBattery"><option value="0">Normal (3.16 / 3.03 V)</option><option value="1">Low (3.00 / 2.75 V)</option><option value="2">Very low (2.90 / 2.70 V)</option></select></div>
         <div style="flex:0"><button id="cgmBatterySet">Set battery</button></div>
       </div>
+      <div style="margin-top:12px">Sensor code <strong id="g6Code" style="font-size:20px;letter-spacing:2px;font-variant-numeric:tabular-nums">—</strong> <span class="muted" id="g6CodeUse"></span></div>
+      <div class="muted" style="margin-top:4px">Printed on a real G6 sensor: type it in the app when it starts the sensor. Started with a code, the sensor needs no calibrations. Started without one (no code), it asks for two finger-stick calibrations after warm-up, then one a day. Each new sensor (after the app stops one) has a new code.</div>
     </div>
 
     <div class="subbox" id="g7Box" hidden>
@@ -174,6 +176,7 @@
         <dt>App key check</dt><dd id="airKeyState">—</dd>
         <dt>Records</dt><dd id="airRecords">—</dd>
         <dt>Raw values</dt><dd id="airValues">—</dd>
+        <dt>An app should show</dt><dd id="airExpected">—</dd>
         <dt>Sensor clock</dt><dd id="airClock">—</dd>
         <dt>Read-only guard</dt><dd id="airGuard">—</dd>
       </dl>
@@ -214,6 +217,8 @@
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airAcceptStartIn"> Accept C0 02 (start)</label>
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airAcceptTimeIn"> Accept C3 02 (time sync)</label>
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airPushIn"> Push new records on a held link <span class="chip warn">UNVERIFIED</span></label>
+        <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airHangUpIn"> Hang up 1 s after the records (this board takes one link per phone)</label>
+        <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airBurstIn"> Advertise as the sensor: a 5 s burst once a minute <span class="muted" id="airBurstSec"></span></label>
       </div>
       <div class="actions">
         <label style="display:flex;gap:8px;align-items:center;margin:0;font-size:14px;color:var(--fg)"><input type="checkbox" id="airGapIn"> Gap (records not stored)</label>
@@ -420,12 +425,12 @@ function posixTZ(){
 } catch(e){} })();
 
 /* ---- CGM ---- */
-const CGM_STATES = {1:'Stopped',2:'Warm-up',6:'OK',16:'Session failed',18:'Temporary issue',24:'Expired',25:'Sensor failed',26:'Session ended'};
+const CGM_STATES = {1:'Stopped',2:'Warm-up',4:'Needs first calibration',5:'Needs second calibration',6:'OK',7:'Needs calibration',16:'Session failed',18:'Temporary issue',24:'Expired',25:'Sensor failed',26:'Session ended'};
 const KINDS = {0:'No CGM',6:'Dexcom G6',7:'Dexcom G7',10:'CareSens Air'};
 let cgmEdited = {}, cgmStatus = null, cgmFetched = 0, cgmFetchedAt = 0;
 ['cgmGlucoseIn','cgmTrendIn','cgmStateIn','cgmBattery','g6Id','cgmSourceIn','cgmIsfIn','cgmIcrIn','cgmBasalIn',
  'airChangesIn','airConnsIn','airPrevIn','airSameIn','airSwIn','airHsIn','airAcceptStartIn','airAcceptTimeIn','airPushIn',
- 'airGapIn','airCrcIn','airEndIn']
+ 'airGapIn','airCrcIn','airEndIn','airHangUpIn','airBurstIn']
   .forEach(id=>{ const e=$(id); if(e) e.oninput=()=>cgmEdited[id]=true; });
 
 async function cgmSend(body, done){
@@ -464,6 +469,8 @@ function airBeh(done){ ['airSwIn','airHsIn','airAcceptStartIn','airAcceptTimeIn'
   cgmSend({command:'airBehaviour', sw:+$('airSwIn').value, handshakeResult:+$('airHsIn').value,
     acceptStart:$('airAcceptStartIn').checked, acceptTime:$('airAcceptTimeIn').checked, pushHeld:$('airPushIn').checked}, done); }
 $('airBehSet').onclick = ()=>airBeh('Behaviour applied');
+$('airHangUpIn').onchange = ()=>{ cgmEdited.airHangUpIn=false; cgmSend({command:'airHangUp', on:$('airHangUpIn').checked}, 'Hang-up set'); };
+$('airBurstIn').onchange = ()=>{ cgmEdited.airBurstIn=false; cgmSend({command:'airBurst', on:$('airBurstIn').checked}, 'Advertising set'); };
 ['airAcceptStartIn','airAcceptTimeIn','airPushIn'].forEach(i=>$(i).onchange=()=>airBeh('Behaviour applied'));
 ['airGapIn','airCrcIn','airEndIn'].forEach(i=>$(i).onchange=()=>{ ['airGapIn','airCrcIn','airEndIn'].forEach(j=>cgmEdited[j]=false);
   cgmSend({command:'airSwitches', gap:$('airGapIn').checked, crcError:$('airCrcIn').checked, ended:$('airEndIn').checked}, 'Switches set'); });
@@ -482,13 +489,14 @@ function showAir(a, now){
   $('airKeyState').textContent = (ks[a.keyCheck]||a.keyCheck)+' · key '+(a.keySet ? 'set' : 'not set');
   $('airRecords').textContent = a.stored ? a.stored+' stored, '+a.firstSeq+' to '+a.lastSeq : 'none yet';
   $('airValues').textContent = a.replay ? 'replaying the built-in recording ('+a.replayRecords+' records)' : 'synthetic (from the glucose below)';
+  $('airExpected').textContent = a.expected ? (a.expected.show+' for record '+a.expected.seq+' (the driver\u2019s calculation); calibration '+a.expected.calibration) : (a.replay ? 'not in this recording' : 'not known: synthetic values follow a made-up mapping, not the sensor\u2019s calculation');
   $('airReplayRow').hidden = !a.replayAvailable;
   $('airClock').textContent = (a.clockSynced ? 'synced (C3 02)' : 'not synced: seconds since start')+(a.started ? ' · started (C0 02)' : '');
   $('airGuard').textContent = a.guardCount ? a.guardCount+': '+a.guardLast : 'nothing refused';
   const set=(id,v)=>{ if(!cgmEdited[id] && document.activeElement!==$(id)){ const e=$(id); if(e.type==='checkbox') e.checked=v; else e.value=v; } };
   set('airChangesIn', a.deviceChanges); set('airConnsIn', String(a.maxConns)); set('airPrevIn', a.refusePrevious); set('airSameIn', a.sameRepairCounts);
   set('airSwIn', a.sw.replace('.','')); set('airHsIn', String(a.handshakeResult)); set('airAcceptStartIn', a.acceptStart);
-  set('airAcceptTimeIn', a.acceptTime); set('airPushIn', a.pushHeld); set('airGapIn', a.gap); set('airCrcIn', a.crcError); set('airEndIn', a.ended);
+  set('airAcceptTimeIn', a.acceptTime); set('airPushIn', a.pushHeld); set('airHangUpIn', a.hangUp); set('airBurstIn', a.burst); $('airBurstSec').textContent = a.burst ? '(at second '+a.burstSecond+')' : ''; set('airGapIn', a.gap); set('airCrcIn', a.crcError); set('airEndIn', a.ended);
 }
 $('g6New').onclick = ()=>{ const id=$('g6Id').value.trim().toUpperCase();
   if(!sure('Start '+(id?'G6 transmitter '+id:'a new G6 transmitter')+'?')) return;
@@ -557,6 +565,14 @@ function showCgm(c){
   ['cgmAdv', 'cgmSend', 'cgmDexDebugNote'].forEach(id=>{ $(id).hidden = kind===10; });
   if(kind===10 && c.air) showAir(c.air, now);
   if(kind===6 && document.activeElement!==$('g6Id') && !$('g6Id').value) $('g6Id').value = c.id || '';
+  if(kind===6){
+    $('g6Code').textContent = c.sensorCode || '—';
+    const calsLeft = c.calsNeeded|0;
+    $('g6CodeUse').textContent = !c.sessionStart ? '(no session: type it when the app starts the sensor)'
+      : c.startMode===1 ? '(this session was started with a code)'
+      : c.startMode===2 ? '(started without a code'+(calsLeft ? ': '+calsLeft+' calibration'+(calsLeft>1?'s':'')+' to go after warm-up)' : ')')
+      : '(this session started before codes were simulated, or by the panel)';
+  }
   if(kind===7) $('g7Pair').textContent = (c.name||'—')+(c.id? ', code '+c.id : '');
   $('cgmGlucose').textContent = c.last && c.last.glucose ? c.last.glucose : c.glucose;
   const tt = trendText(c.last);
