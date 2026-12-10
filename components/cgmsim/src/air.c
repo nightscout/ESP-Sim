@@ -616,7 +616,11 @@ bool air_on_connect(air_t *a, int conn, const air_peer_t *peer)
     if (conn < 0 || conn >= AIR_CONNS || !a->on) {
         return false;
     }
-    a->advertising = false; /* a connection ends the advertising set */
+    /* The controller ended the set for this link; the radio must hear it
+     * too, or it still wants the set and its watch starts it again 3 s into
+     * the link (bench 2026-12-10). A real sensor is silent while linked; with
+     * room for another link, air_tick advertises again in the next burst. */
+    advertise(a, false);
     a->adv_lost_since = 0;
     int max = a->st.max_conns ? a->st.max_conns : 1;
     if (n_used(a) >= max) {

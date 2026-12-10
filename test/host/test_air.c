@@ -31,6 +31,7 @@ typedef struct {
     } sent[MAX_SENT];
     int n_sent;
     bool advertising;
+    bool wanted; /* what the Air last asked the radio for (the board's cgm_adv_on) */
     char adv_name[16];
     int disconnects[AIR_CONNS];
     int forgets;
@@ -63,6 +64,7 @@ static void a_advertise(void *ctx, bool on, const char *name, const uint8_t addr
 {
     adv_starts += on;
     af.advertising = on;
+    af.wanted = on;
     snprintf(af.adv_name, sizeof af.adv_name, "%s", name);
 }
 static void a_forget(void *ctx, const air_peer_t *p)
@@ -393,10 +395,13 @@ static void test_burst(void)
         air_tick(&A);
     }
     CHECK(connect_from(0, &PHONE));
+    /* Bench 2026-12-10: the Air forgot to tell the radio, which still
+     * wanted its set and started it again 3 s into the link. */
+    CHECK(!af.wanted);
     for (int i = 0; i < 2 * AIR_BURST_PERIOD; i++) {
         af.now++;
         air_tick(&A);
-        CHECK(!af.advertising);
+        CHECK(!af.advertising && !af.wanted);
     }
     air_on_disconnect(&A, 0);
     /* Off: always on air while there is room. */

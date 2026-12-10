@@ -919,24 +919,62 @@ static bool connect_up(const struct ble_gap_event *event)
     return true;
 }
 
+/* When a link is up. A peripheral's link is up at the central's CONNECT_IND,
+ * and the central may use it at once: an nRF52840 (SoftDevice S140) asks for
+ * the ATT MTU, a bonded central starts encryption. NimBLE tells the
+ * application only after reading the central's version and features
+ * (60-150 ms), and with CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT it
+ * held every ATT request and GAP event of that time until then, and threw
+ * them away when the read's status was not 0 (bench 2026-12-10: 0x1A from
+ * that nRF52840; its MTU request was never answered). So the option is off
+ * (sdkconfig.defaults): requests are answered as they come, as a real
+ * peripheral does, and each device takes its link up at the first news of
+ * it, the end of its advertising set (reason 0, with the link's handle,
+ * which comes before any of the link's traffic), or else the connect event. */
+#if CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT
+#error "CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT must be off (sdkconfig.defaults): delete sdkconfig and build again"
+#endif
+
+static bool link_exists(uint16_t h)
+{
+    struct ble_gap_conn_desc d;
+    return h != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(h, &d) == 0;
+}
+
+/* A set ended for a link (reason 0): its handle, if the link is up. */
+static uint16_t adv_link(const struct ble_gap_event *event)
+{
+    return event->adv_complete.reason == 0 && link_exists(event->adv_complete.conn_handle)
+               ? event->adv_complete.conn_handle
+               : BLE_HS_CONN_HANDLE_NONE;
+}
+
+static void pod_link_up(uint16_t h)
+{
+    if (pod_conn == h || !link_exists(h)) {
+        return; /* taken up already, from its set's end, or gone */
+    }
+    pod_conn = h;
+    security_for(true);
+    ESP_LOGI(TAG, "phone connected to the %s", ypso_mode ? "YpsoPump" : "pod");
+    if (ypso_mode) {
+        ypso_app_on_connect();
+    } else {
+        push(DASH_EV_CONNECTED, NULL, 0);
+    }
+}
+
 static int pod_gap_event(struct ble_gap_event *event, void *arg)
 {
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (connect_up(event)) {
-            pod_conn = event->connect.conn_handle;
-            security_for(true);
-            ESP_LOGI(TAG, "phone connected to the %s", ypso_mode ? "YpsoPump" : "pod");
-            if (ypso_mode) {
-                ypso_app_on_connect();
-            } else {
-                push(DASH_EV_CONNECTED, NULL, 0);
-            }
-        } else {
+            pod_link_up(event->connect.conn_handle);
+        } else if (pod_conn != event->connect.conn_handle) {
             ESP_LOGW(TAG, "a connection to the %s did not come up (status %d)", ypso_mode ? "YpsoPump" : "pod",
                      event->connect.status);
             pod_advertise_now();
-        }
+        } /* else taken up already: its disconnect event follows */
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "phone disconnected from the %s (reason 0x%x)", ypso_mode ? "YpsoPump" : "pod",
@@ -951,10 +989,13 @@ static int pod_gap_event(struct ble_gap_event *event, void *arg)
         pod_advertise_now();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
-        /* Reason 0: a central is connecting, and its connect event comes
-         * after the remote-features read. Starting the set again now would
-         * advertise beside a link still being set up; the watch starts it if
-         * that link never comes up, and the disconnect does after it. */
+        /* Reason 0: a central connected, and this is the first news of its
+         * link (its connect event comes after the remote-features read):
+         * taken up now (link_exists). Not advertised again beside it; the
+         * disconnect starts the set again, the watch if no link came. */
+        if (adv_link(event) != BLE_HS_CONN_HANDLE_NONE) {
+            pod_link_up(adv_link(event));
+        }
         if (adv_watch_ended(&pump_watch, event->adv_complete.reason) && pod_conn == BLE_HS_CONN_HANDLE_NONE) {
             pod_advertise_now();
         }
@@ -1082,47 +1123,55 @@ static void air_gap_event(struct ble_gap_event *event)
     }
 }
 
+/* A central's link to the CGM is up (see link_exists): a slot for it. */
+static void cgm_link_up(uint16_t h, bool air)
+{
+    if (cgm_slot(h) >= 0 || !link_exists(h)) {
+        return; /* taken up already, from its set's end, or gone */
+    }
+    int slot = -1;
+    for (int i = 0; i < (air ? AIR_CONNS : 1); i++) {
+        if (cgm_conns[i] == BLE_HS_CONN_HANDLE_NONE) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        ESP_LOGW(TAG, "a central connected to the CGM with no link free: hanging up");
+        ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
+        return;
+    }
+    cgm_conns[slot] = h;
+    if (air) {
+        struct ble_gap_conn_desc d;
+        security_air();
+        air_peer_t p = {0};
+        if (ble_gap_conn_find(h, &d) == 0) {
+            p = air_peer(&d.peer_ota_addr);
+        }
+        if (!air_app_on_connect(slot, &p)) {
+            ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return;
+    }
+    security_for(false);
+    ESP_LOGI(TAG, "CGM link security config: io %u, mitm %u, sc %u, sc_only %u, level %u, bonding %u",
+             ble_hs_cfg.sm_io_cap, ble_hs_cfg.sm_mitm, ble_hs_cfg.sm_sc, ble_hs_cfg.sm_sc_only,
+             ble_hs_cfg.sm_sec_lvl, ble_hs_cfg.sm_bonding);
+    cgm_app_on_connect();
+}
+
 static int cgm_gap_event(struct ble_gap_event *event, void *arg)
 {
     bool air = cgm_app_is_air();
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (connect_up(event)) {
-            uint16_t h = event->connect.conn_handle;
-            int slot = -1;
-            for (int i = 0; i < (air ? AIR_CONNS : 1); i++) {
-                if (cgm_conns[i] == BLE_HS_CONN_HANDLE_NONE) {
-                    slot = i;
-                    break;
-                }
-            }
-            if (slot < 0) {
-                ESP_LOGW(TAG, "a central connected to the CGM with no link free: hanging up");
-                ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
-                break;
-            }
-            cgm_conns[slot] = h;
-            if (air) {
-                struct ble_gap_conn_desc d;
-                security_air();
-                air_peer_t p = {0};
-                if (ble_gap_conn_find(h, &d) == 0) {
-                    p = air_peer(&d.peer_ota_addr);
-                }
-                if (!air_app_on_connect(slot, &p)) {
-                    ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
-                }
-                break;
-            }
-            security_for(false);
-            ESP_LOGI(TAG, "CGM link security config: io %u, mitm %u, sc %u, sc_only %u, level %u, bonding %u",
-                     ble_hs_cfg.sm_io_cap, ble_hs_cfg.sm_mitm, ble_hs_cfg.sm_sc, ble_hs_cfg.sm_sc_only,
-                     ble_hs_cfg.sm_sec_lvl, ble_hs_cfg.sm_bonding);
-            cgm_app_on_connect();
-        } else {
+            cgm_link_up(event->connect.conn_handle, air);
+        } else if (cgm_slot(event->connect.conn_handle) < 0) {
             ESP_LOGW(TAG, "a connection to the CGM did not come up (status %d)", event->connect.status);
             cgm_advertise_now();
-        }
+        } /* else taken up already: its disconnect event follows */
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
         /* 0x205 later means the device's key is not the one kept here: it must pair again. */
@@ -1153,6 +1202,9 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
          * again at once (the watch retries if this start fails). */
         ESP_LOGI(TAG, "CGM advertising ended (reason %d, link %u)", event->adv_complete.reason,
                  event->adv_complete.conn_handle);
+        if (adv_link(event) != BLE_HS_CONN_HANDLE_NONE) {
+            cgm_link_up(adv_link(event), air);
+        }
         if (adv_watch_ended(&cgm_watch, event->adv_complete.reason)) {
             ESP_LOGI(TAG, "advertising: set 1 (%s) on again after reason %d", set_name(CGM_INSTANCE),
                      event->adv_complete.reason);
@@ -1199,17 +1251,25 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+static void medtrum_link_up(uint16_t h)
+{
+    if (medtrum_conn == h || !link_exists(h)) {
+        return; /* taken up already, from its set's end, or gone */
+    }
+    medtrum_conn = h;
+    ESP_LOGI(TAG, "phone connected to the Medtrum base");
+    push_medtrum(MEDTRUM_EV_CONNECTED, NULL, 0);
+}
+
 static int medtrum_gap_event(struct ble_gap_event *event, void *arg)
 {
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (connect_up(event)) {
-            medtrum_conn = event->connect.conn_handle;
-            ESP_LOGI(TAG, "phone connected to the Medtrum base");
-            push_medtrum(MEDTRUM_EV_CONNECTED, NULL, 0);
-        } else {
+            medtrum_link_up(event->connect.conn_handle);
+        } else if (medtrum_conn != event->connect.conn_handle) {
             medtrum_advertise_now();
-        }
+        } /* else taken up already: its disconnect event follows */
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "phone disconnected from the Medtrum base (reason 0x%x)", event->disconnect.reason);
@@ -1219,6 +1279,9 @@ static int medtrum_gap_event(struct ble_gap_event *event, void *arg)
         medtrum_advertise_now();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
+        if (adv_link(event) != BLE_HS_CONN_HANDLE_NONE) {
+            medtrum_link_up(adv_link(event));
+        }
         if (adv_watch_ended(&pump_watch, event->adv_complete.reason) && medtrum_conn == BLE_HS_CONN_HANDLE_NONE) {
             medtrum_advertise_now(); /* not for reason 0: see the pod's */
         }
@@ -1355,6 +1418,19 @@ void ble_diag_line(void)
              cgm_conns[0] != BLE_HS_CONN_HANDLE_NONE ? "up" : "-", cgm_conns[1] != BLE_HS_CONN_HANDLE_NONE ? "up" : "-",
              host_links, ble_gap_ext_adv_active(POD_INSTANCE) ? "on" : "off",
              ble_gap_ext_adv_active(CGM_INSTANCE) ? "on" : "off", cgm_adv_air ? " (Air)" : "");
+    /* The least stack each busy task has had left since boot, in bytes: the
+     * Air's and the YpsoPump's protocols run in the host task's callbacks. */
+    static const char *const names[] = {"nimble_host", "cgm", "ypso", "pod", "clock"};
+    char line[128];
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        TaskHandle_t t = xTaskGetHandle(names[i]);
+        if (t && at < sizeof line) {
+            at += (size_t)snprintf(line + at, sizeof line - at, " %s %u", names[i],
+                                   (unsigned)uxTaskGetStackHighWaterMark(t));
+        }
+    }
+    ESP_LOGI(TAG, "stack left at most:%s", at ? line : " (no tasks found)");
 }
 
 static void on_sync(void)

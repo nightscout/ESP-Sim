@@ -28,6 +28,11 @@ CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=251
 CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=24
 CONFIG_BT_NIMBLE_SVC_GAP_DEVICE_NAME=" :: Fake POD ::"
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+# Answer a central's ATT requests and pairing as they come, from the moment
+# the link is up: with this on, NimBLE held them until its connect event and
+# dropped them when the central's features read failed (an nRF52840's MTU
+# request was never answered). main/ble.c takes each link up early instead.
+CONFIG_BT_NIMBLE_DEFER_CONN_EVENTS_UNTIL_CONNECT=n
 
 # Wi-Fi alongside Bluetooth, for the control panel
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y

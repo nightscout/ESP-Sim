@@ -5,6 +5,10 @@ idf_component_register(
     PRIV_REQUIRES dashpod cgmsim medtrumpatch ypsosim portalsim bt nvs_flash esp_wifi esp_netif esp_event esp_http_server esp_timer lwip app_update bootloader_support esp_app_format
 )
 
+# A crash's reason, backtrace and last log lines, kept for the next boot
+# (remote.c): the panic handler is wrapped.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+
 # The pages, gzipped at build time and served with Content-Encoding: gzip
 # (pages.c): a quarter of the bytes over a radio the board shares with
 # Bluetooth. Python, because ESP-IDF always has it. The page_gz/ prefix keeps
