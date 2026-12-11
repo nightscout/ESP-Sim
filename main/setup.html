@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <title>Setup | ESP-Sim</title>
 <style>
   :root { color-scheme: dark; --bg:#14161a; --card:#1d2026; --line:#2b2f37; --fg:#e8eaed; --mut:#9aa0aa; --accent:#4f9cf8; --ok:#43c06d; --warn:#e0a53b; --bad:#e2574c; }
@@ -10,7 +11,8 @@
   body { margin:0; font:15px/1.45 -apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
   .sheet { max-width:420px; margin:0 auto; padding:14px 14px 28px; }
   .banner { display:flex; align-items:center; gap:10px; background:#232830; border:1px solid var(--line); border-radius:12px; padding:10px 12px; font-size:13px; color:var(--mut); margin-bottom:14px; }
-  .banner .board { margin-left:auto; }
+  .banner .board { margin-left:auto; display:flex; gap:6px; align-items:center; }
+  .banner .board img { width:18px; height:18px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:14px; }
   .card h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0 0 12px; }
   label { display:block; font-size:13px; color:var(--mut); margin:10px 0 4px; }
@@ -26,7 +28,7 @@
 </head>
 <body>
 <div class="sheet">
-<div class="banner">Wi-Fi setup <span class="board">ESP-Sim</span></div>
+<div class="banner">Wi-Fi setup <span class="board"><img src="/favicon.svg" alt="">ESP-Sim</span></div>
 <div class="card">
   <h2>Connect a network</h2>
   <p class="muted" style="margin:0 0 6px">You're already on the board's own network. Join a 2.4 GHz network and the board restarts on it: this sheet goes away and the control pages are served on that network. If the network or password is wrong, the board comes back as its own access point: reconnect and try again.</p>

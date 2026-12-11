@@ -638,9 +638,11 @@ void panel_start(dash_pod_t *pod)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 12288; /* room for the larger handlers */
-    /* 17 routes here, 3 remote (log, history, firmware), 6 settings, 3 pump and
-     * 4 captive (the last is the wildcard catch-all): 33, with headroom. */
-    cfg.max_uri_handlers = 40;
+    /* 17 routes here, 3 remote (log, history, firmware), 2 icon, 6 settings,
+     * 3 pump and 4 captive (the last is the wildcard catch-all): 35, with
+     * headroom. The table is allocated once at start, a pointer per slot, so
+     * spare slots cost 4 bytes each. */
+    cfg.max_uri_handlers = 64;
     cfg.uri_match_fn = httpd_uri_match_wildcard; /* for the portal's catch-all */
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &cfg));
