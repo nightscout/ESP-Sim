@@ -628,8 +628,8 @@ static void test_records(void)
     CHECK(le16(r + 22) == 3350);
     /* 30 samples from 100 to 160 mg/dL on the synthetic line (+-4 noise). */
     int first = le16(r + 24), last = le16(r + 24 + 58);
-    CHECK(abs(first - (AIR_ADC_BASE + AIR_ADC_PER_MGDL * 102)) <= 4);
-    CHECK(abs(last - (AIR_ADC_BASE + AIR_ADC_PER_MGDL * 160)) <= 4);
+    CHECK(abs(first - (AIR_ADC_BASE + AIR_ADC_PER_MGDL_X100 * 102 / 100)) <= 4);
+    CHECK(abs(last - (AIR_ADC_BASE + AIR_ADC_PER_MGDL_X100 * 160 / 100)) <= 4);
     for (int i = 1; i < 30; i++) {
         CHECK(le16(r + 24 + 2 * i) + 8 >= le16(r + 22 + 2 * i)); /* rising */
     }

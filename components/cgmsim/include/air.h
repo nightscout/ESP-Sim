@@ -67,9 +67,11 @@ static inline bool air_chr_secure(air_chr_t c)
 #define AIR_STATE_VERSION 2 /* 2: the replay flag */
 #define AIR_HANG_UP_TICKS 3 /* air_service calls (100 ms each on the board) of quiet after the records */
 
-/* The synthetic glucose-to-ADC mapping (NOT the vendor's): adc = BASE + PER * mg/dL. */
-#define AIR_ADC_BASE 1000
-#define AIR_ADC_PER_MGDL 20
+/* The synthetic glucose-to-ADC mapping: adc = BASE + PER_X100 * mg/dL / 100. */
+/* Fitted to the vendor calculation with the factory values below (eapp 0.075, vref 1.50,
+ * slope100 5.0), so an app running it shows the intended glucose within about 5% (55-400 mg/dL). */
+#define AIR_ADC_BASE 1987
+#define AIR_ADC_PER_MGDL_X100 1349
 
 typedef struct {
     uint8_t type; /* 0 public, 1 random */

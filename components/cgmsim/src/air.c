@@ -189,9 +189,9 @@ void air_info_blob(const air_state_t *st, bool corrupt, uint8_t out[AIR_INFO_LEN
      * values, then filler. None of it is a real sensor's factory data. */
     memset(out, 0, AIR_INFO_LEN);
     out[0] = 3;          /* sensorVersion */
-    putf(out + 1, 1000.0f); /* ycept: the synthetic mapping's, not the vendor's */
+    putf(out + 1, (float)AIR_ADC_BASE); /* ycept: the synthetic mapping's, not the vendor's */
     putf(out + 5, 5.0f);    /* slope100: inside the vendor calculation's range (2.5-8.1) */
-    putf(out + 9, 20.0f);   /* slope */
+    putf(out + 9, AIR_ADC_PER_MGDL_X100 / 100.0f); /* slope: the synthetic mapping's */
     putf(out + 13, 0.99f);  /* r2 */
     putf(out + 17, 60.0f);  /* t90 */
     putf(out + 21, 1.0f);   /* slope_ratio */
@@ -234,7 +234,7 @@ uint16_t air_adc(const air_rec_t *r, int i)
     x *= 0x5bd1e995u;
     x ^= x >> 15;
     int noise = (int)(x % 9) - 4;
-    int32_t v = AIR_ADC_BASE + AIR_ADC_PER_MGDL * g10 / 10 + noise;
+    int32_t v = AIR_ADC_BASE + AIR_ADC_PER_MGDL_X100 * g10 / 1000 + noise;
     return (uint16_t)(v < 0 ? 0 : v > 65535 ? 65535 : v);
 }
 
