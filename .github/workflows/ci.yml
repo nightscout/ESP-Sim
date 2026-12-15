@@ -77,6 +77,8 @@ jobs:
         run: make -C test/host dns
       - name: Bonds
         run: make -C test/host bonds
+      - name: Advertising watch
+        run: make -C test/host radio
       - name: Status screen
         run: make -C test/host screen
 

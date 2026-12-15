@@ -108,6 +108,15 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *e = data;
         sta_failures = 0;
         sta_joined = true;
+        if (ap_started) {
+            /* Joined again: the access point (started when joining failed)
+             * goes. It shares the one radio with Bluetooth, and an access
+             * point beside a station is the hardest case for coexistence. */
+            ESP_LOGW(TAG, "joined the saved network: the access point is off again");
+            esp_wifi_set_mode(WIFI_MODE_STA);
+            ap_started = false;
+            dns_stop();
+        }
         ESP_LOGW(TAG, "control panel at http://" IPSTR "/", IP2STR(&e->ip_info.ip));
         if (!sntp_started) {
             sntp_started = true;
@@ -664,9 +673,11 @@ void panel_start(dash_pod_t *pod)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 12288; /* room for the larger handlers */
-    /* 19 routes here, 3 remote (log, history, firmware), 6 settings, 3 pump and
-     * 4 captive (the last is the wildcard catch-all): 35, with headroom. */
-    cfg.max_uri_handlers = 40;
+    /* 19 routes here, 3 remote (log, history, firmware), 2 icon, 6 settings,
+     * 3 pump and 4 captive (the last is the wildcard catch-all): 37, with
+     * headroom. The table is allocated once at start, a pointer per slot, so
+     * spare slots cost 4 bytes each. */
+    cfg.max_uri_handlers = 64;
     cfg.uri_match_fn = httpd_uri_match_wildcard; /* for the portal's catch-all */
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &cfg));

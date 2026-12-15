@@ -24,13 +24,22 @@
 
 #include "app.h"
 #include "esp_app_desc.h"
+#include "esp_attr.h"
+#include "esp_debug_helpers.h"
+#include "esp_private/panic_internal.h"
+#include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+#include "esp_cpu_utils.h"
+#include "xtensa_context.h"
+#else
+#include "riscv/rvruntime-frames.h"
+#endif
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
-#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -71,6 +80,128 @@ static int tee(const char *fmt, va_list ap)
 void remote_log_init(void)
 {
     original = esp_log_set_vprintf(tee);
+}
+
+/* ---- what a crash leaves for the next boot ----------------------------------------------
+ *
+ * A panic prints its reason and backtrace on the serial port only, and the
+ * log ring above starts over with the restart: a board on Wi-Fi alone kept
+ * nothing but "restarted: reason 4" (bench 2026-12-10). So the panic handler
+ * is wrapped (-Wl,--wrap=esp_panic_handler, main/CMakeLists.txt) to keep the
+ * reason, the task, the backtrace and the log's last lines in RTC memory,
+ * which a panic's restart leaves alone; the next boot logs them. Decode the
+ * backtrace against that firmware's ELF:
+ *   xtensa-esp32s3-elf-addr2line -pfiaC -e build/esp_sim_dash.elf 0x... 0x... */
+#define CRASH_MAGIC 0x43725368u
+#define CRASH_DEPTH 24
+#define CRASH_TAIL 2048
+typedef struct {
+    uint32_t magic;
+    int core, depth;
+    uint32_t pc[CRASH_DEPTH];
+    char what[160]; /* reason: description (abort details) */
+    char task[16];
+    uint32_t tail_len;
+    char tail[CRASH_TAIL];
+} crash_t;
+static RTC_NOINIT_ATTR crash_t crash;
+
+static void IRAM_ATTR crash_add(size_t *at, const char *s)
+{
+    for (; s && *s && *at < sizeof crash.what - 1; s++) {
+        crash.what[(*at)++] = *s;
+    }
+    crash.what[*at] = 0;
+}
+
+void __real_esp_panic_handler(panic_info_t *info);
+
+void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
+{
+    size_t at = 0;
+    crash.core = info->core;
+    crash_add(&at, info->reason);
+    if (info->description) {
+        crash_add(&at, ": ");
+        crash_add(&at, info->description);
+    }
+    if (g_panic_abort && g_panic_abort_details) {
+        crash_add(&at, " (");
+        crash_add(&at, g_panic_abort_details);
+        crash_add(&at, ")");
+    }
+    const char *t = pcTaskGetName(NULL);
+    size_t k = 0;
+    for (; t && t[k] && k < sizeof crash.task - 1; k++) {
+        crash.task[k] = t[k];
+    }
+    crash.task[k] = 0;
+    crash.depth = 0;
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+    const XtExcFrame *xf = info->frame;
+    if (xf) {
+        esp_backtrace_frame_t f = {.pc = xf->pc, .sp = xf->a1, .next_pc = xf->a0, .exc_frame = (void *)xf};
+        crash.pc[crash.depth++] = esp_cpu_process_stack_pc(f.pc);
+        while (crash.depth < CRASH_DEPTH && f.next_pc && esp_stack_ptr_is_sane(f.sp) &&
+               esp_backtrace_get_next_frame(&f)) {
+            crash.pc[crash.depth++] = esp_cpu_process_stack_pc(f.pc);
+        }
+    }
+#else
+    /* RISC-V (the C3) keeps no frame chain to walk without eh_frame: the
+     * faulting PC and its return address only. */
+    const RvExcFrame *rf = info->frame;
+    if (rf) {
+        crash.pc[crash.depth++] = rf->mepc;
+        crash.pc[crash.depth++] = rf->ra;
+    }
+#endif
+    /* The log's last lines (the ring is intact; its lock is not taken here). */
+    uint32_t end = total, n = end < CRASH_TAIL ? end : CRASH_TAIL;
+    for (uint32_t i = 0; i < n; i++) {
+        crash.tail[i] = ring[(end - n + i) % RING];
+    }
+    crash.tail_len = n;
+    crash.magic = CRASH_MAGIC;
+    __real_esp_panic_handler(info);
+}
+
+/* At boot: what the last crash left, into the log, once. */
+static void crash_report(void)
+{
+    if (crash.magic != CRASH_MAGIC) {
+        return;
+    }
+    crash.magic = 0;
+    if (esp_reset_reason() != ESP_RST_PANIC) {
+        return; /* left from an older crash, then a power cut or a reset */
+    }
+    crash.what[sizeof crash.what - 1] = 0;
+    crash.task[sizeof crash.task - 1] = 0;
+    ESP_LOGE(TAG, "the last restart was a crash on core %d in task %s: %s", crash.core, crash.task, crash.what);
+    char bt[CRASH_DEPTH * 11 + 1];
+    size_t at = 0;
+    for (int i = 0; i < crash.depth && i < CRASH_DEPTH; i++) {
+        at += (size_t)snprintf(bt + at, sizeof bt - at, " 0x%08lx", (unsigned long)crash.pc[i]);
+    }
+    bt[at] = 0;
+    ESP_LOGE(TAG, "crash backtrace:%s", bt);
+    ESP_LOGE(TAG, "the log's last lines before it:");
+    uint32_t n = crash.tail_len < CRASH_TAIL ? crash.tail_len : CRASH_TAIL;
+    uint32_t i = 0;
+    while (i < n && crash.tail[i] != '\n') {
+        i++; /* from the first whole line */
+    }
+    while (i < n) {
+        uint32_t j = i + 1;
+        while (j < n && crash.tail[j] != '\n') {
+            j++;
+        }
+        if (j > i + 1) {
+            ESP_LOGE(TAG, "| %.*s", (int)(j - i - 1), crash.tail + i + 1);
+        }
+        i = j;
+    }
 }
 
 static esp_err_t get_log(httpd_req_t *req)
@@ -214,6 +345,7 @@ void remote_start(httpd_handle_t server)
                  (unsigned)ns.total_entries, (unsigned)ns.free_entries);
     }
     ESP_LOGI(TAG, "restarted: reason %d", (int)esp_reset_reason());
+    crash_report();
     if (run && esp_ota_get_state_partition(run, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
         ESP_LOGW(TAG, "new firmware on trial: kept if it stays up a minute");
         const esp_timer_create_args_t t = {.callback = prove, .name = "prove"};

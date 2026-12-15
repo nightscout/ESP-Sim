@@ -197,7 +197,7 @@ static void test_g7(void)
     run(&c, 1);
     const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
     CHECK(r->state == CGM_STATE_OK && r->glucose == 150 && r->trend == 10);
-    CHECK(c.st.glucose == 155); /* +1 mg/dL/min for 5 minutes */
+    CHECK(c.st.glucose == 150); /* the wave's centre stays */
     CHECK(fk.advertising);
 
     /* The phone connects and listens to auth: it is told the session is
@@ -303,7 +303,7 @@ static void test_g6_passive(void)
     const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
     CHECK(le32(fk.sent[g].p + 6) == r->t - c.st.activated);
     CHECK(le16(fk.sent[g].p + 10) == r->glucose && fk.sent[g].p[12] == 6);
-    CHECK((int8_t)fk.sent[g].p[13] == -20);
+    CHECK((int8_t)fk.sent[g].p[13] == r->trend && r->trend >= -20 && r->trend <= 20); /* -20 times the wave's cosine */
 
     /* Backfill: frames, then 0x51 whose length, CRC and times match them, as
      * CGMBLEKit checks. */
@@ -417,11 +417,13 @@ static void test_g6_active(void)
     CHECK(fk.sent[3].p[0] == 0x4b && fk.sent[3].n == 19);
     CHECK(c.sent_glucose);
 
-    /* Calibrate to 110: the calibration data says so. */
+    /* Calibrate to 110 once warmed up: the calibration data says so. */
+    cgm_skip_warmup(&c);
     clear_sent();
     uint8_t cal[7] = {0x34, 110, 0, 20, 0, 0, 0};
     send_cmd(&c, cal, 7);
     CHECK(fk.n_sent == 1 && fk.sent[0].p[0] == 0x35 && fk.sent[0].n == 5 && crc_ok(fk.sent[0].p, 5));
+    CHECK(fk.sent[0].p[2] == 0x06); /* started without a code: the second calibration still needed */
     send_cmd(&c, (const uint8_t *)"\x32", 1);
     CHECK(fk.n_sent == 2 && le16(fk.sent[1].p + 11) == 110 && le32(fk.sent[1].p + 13) == 20);
 
@@ -445,6 +447,92 @@ static void test_g6_active(void)
     int d = fk.disconnects;
     cgm_on_write(&c, CGM_CHR_CONTROL, (const uint8_t *)"\x09", 1);
     CHECK(fk.disconnects == d + 1);
+}
+
+/* ---- G6 sensor codes: with a code, factory calibrated; without, two calibrations ---- */
+
+/* A start at transmitter time `t`, with the code's values or none. */
+static void g6_start(cgm_t *c, uint32_t t, const char *code)
+{
+    uint8_t m[15] = {0x26};
+    m[1] = (uint8_t)t;
+    m[2] = (uint8_t)(t >> 8);
+    m[3] = (uint8_t)(t >> 16);
+    m[4] = (uint8_t)(t >> 24);
+    uint16_t a = 0, b = 0;
+    if (code && !cgm_g6_code_values(code, &a, &b)) {
+        a = 1234; /* no code's values */
+        b = 5678;
+    }
+    m[9] = (uint8_t)a;
+    m[10] = (uint8_t)(a >> 8);
+    m[11] = (uint8_t)b;
+    m[12] = (uint8_t)(b >> 8);
+    send_cmd(c, m, code ? 15 : 9);
+}
+
+static uint8_t g6_calibrate(cgm_t *c, uint16_t g)
+{
+    clear_sent();
+    uint8_t cal[7] = {0x34, (uint8_t)g, (uint8_t)(g >> 8)};
+    uint32_t t = (uint32_t)(fk.now - c->st.activated);
+    memcpy(cal + 3, &t, 4);
+    send_cmd(c, cal, 7);
+    return fk.n_sent == 1 && fk.sent[0].p[0] == 0x35 ? fk.sent[0].p[2] : 0xff;
+}
+
+static void test_g6_codes(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "8G1234", fk.now);
+    /* A new sensor carries one of the published codes. */
+    uint16_t a, b;
+    CHECK(strlen(st.code) == 4 && cgm_g6_code_values(st.code, &a, &b));
+    CHECK(cgm_g6_code_values("5915", &a, &b) && a == 3100 && b == 3600);
+    CHECK(!cgm_g6_code_values("1234", &a, &b) && !cgm_g6_code_values("0000", &a, &b));
+    cgm_init(&c, &st, &fio);
+    connect(&c);
+
+    /* Values no code stands for: refused (info 03), no session. */
+    send_cmd(&c, (const uint8_t *)"\x28\x01\0\0\0", 5);
+    clear_sent();
+    g6_start(&c, 10, "1234");
+    CHECK(fk.n_sent == 1 && fk.sent[0].p[0] == 0x27 && fk.sent[0].p[2] == 0x03 && crc_ok(fk.sent[0].p, 17));
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_STOPPED);
+
+    /* With this sensor's code: warm-up, then readings with no calibration. */
+    char code[5];
+    memcpy(code, c.st.code, 5);
+    clear_sent();
+    g6_start(&c, 20, code);
+    CHECK(fk.n_sent == 1 && fk.sent[0].p[2] == 0x01 && c.st.start_mode == CGM_G6_START_CODE);
+    CHECK(g6_calibrate(&c, 120) == 0x0E); /* warming up: not ready */
+    cgm_skip_warmup(&c);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
+
+    /* Stopped: the next sensor has a code, and a calibration is refused. */
+    send_cmd(&c, (const uint8_t *)"\x28\x30\0\0\0", 5);
+    CHECK(strlen(c.st.code) == 4 && g6_calibrate(&c, 120) == 0x0B);
+
+    /* Without a code: after warm-up, first then second calibration, then readings. */
+    fk.now += 600;
+    g6_start(&c, (uint32_t)(fk.now - c.st.activated), NULL);
+    CHECK(c.st.start_mode == CGM_G6_START_NO_CODE);
+    cgm_skip_warmup(&c);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_FIRST_CALIBRATION);
+    CHECK(g6_calibrate(&c, 20) == 0x08); /* out of range: rejected, still needs the first */
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_FIRST_CALIBRATION);
+    CHECK(g6_calibrate(&c, 130) == 0x06);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_SECOND_CALIBRATION);
+    CHECK(g6_calibrate(&c, 128) == 0x00);
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
+    /* A day on: a calibration is due (readings still shown), and one clears it. */
+    fk.now += 24 * 3600;
+    CHECK(cgm_current_state(&c.st, fk.now) == CGM_STATE_G6_NEEDS_CALIBRATION);
+    CHECK(g6_calibrate(&c, 110) == 0x00 && cgm_current_state(&c.st, fk.now) == CGM_STATE_OK);
 }
 
 /* ---- G6 slots: the phone app and a watch in the same window ---------------------- */
@@ -585,16 +673,20 @@ static void test_status(void)
     /* In warm-up the reading has no glucose: no trend and no change. */
     CHECK(strstr(js, "\"trend\":null,\"delta\":null}"));
     /* The last reading's trend as sent, and the change from the one before:
-     * 2 mg/dL a minute is 10 mg/dL a reading. */
+     * a 2 mg/dL/min wave: 5 minutes in, 30 degrees on, it has risen 10 and slopes 17 tenths. */
     cgm_skip_warmup(&c);
     cgm_set_glucose(&c, 120, 20);
     run(&c, 2 * CGM_READING_INTERVAL);
     cgm_status_json(&c, js, sizeof js);
-    CHECK(strstr(js, "\"state\":6,") && strstr(js, "\"trend\":20,\"delta\":10}"));
+    char want[48];
+    const cgm_reading_t *l1 = &c.st.hist[c.st.n_hist - 1], *l0 = &c.st.hist[c.st.n_hist - 2];
+    snprintf(want, sizeof want, "\"trend\":%d,\"delta\":%d}", l1->trend, l1->glucose - l0->glucose);
+    CHECK(strstr(js, "\"state\":6,") && strstr(js, want));
     /* A missed reading between: the change is not known. */
     c.st.hist[c.st.n_hist - 2].seq -= 1;
     cgm_status_json(&c, js, sizeof js);
-    CHECK(strstr(js, "\"trend\":20,\"delta\":null}"));
+    snprintf(want, sizeof want, "\"trend\":%d,\"delta\":null}", l1->trend);
+    CHECK(strstr(js, want));
     cgm_new_sensor(&c, CGM_G6, "81AB7Q");
     CHECK(c.st.kind == CGM_G6 && strcmp(c.st.id, "81AB7Q") == 0 && c.st.n_hist == 0);
     cgm_new_sensor(&c, CGM_OFF, NULL);
@@ -965,12 +1057,66 @@ static void test_g6_backfill_request(void)
     cgm_on_disconnect(&c);
 }
 
+/* ---- Fixed mode: a sine wave round the set value ------------------------------------ */
+
+static void test_fixed_wave(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "81AB7Q", fk.now);
+    cgm_init(&c, &st, &fio);
+    cgm_skip_warmup(&c);
+    cgm_set_glucose(&c, 100, 50);
+    run(&c, 3 * 3600); /* history full */
+    /* Its steepest slope the trend, +5 mg/dL/min: 100 +/- 48. */
+    cgm_set_glucose(&c, 100, 50);
+    int lo = 999, hi = 0, up = 0, down = 0;
+    for (int m = 0; m < 12; m++) { /* a 60-minute wave, a reading every 5 */
+        run(&c, CGM_READING_INTERVAL);
+        const cgm_reading_t *r = &c.st.hist[c.st.n_hist - 1];
+        lo = r->glucose < lo ? r->glucose : lo;
+        hi = r->glucose > hi ? r->glucose : hi;
+        up += r->trend > 0;
+        down += r->trend < 0;
+    }
+    CHECK(hi >= 145 && hi <= 149 && lo >= 51 && lo <= 55);
+    CHECK(up >= 4 && down >= 4 && c.st.glucose == 100); /* the trend follows the slope; the centre stays */
+    /* Trend 0 holds the value flat. */
+    cgm_set_glucose(&c, 120, 0);
+    run(&c, 3 * CGM_READING_INTERVAL);
+    CHECK(c.st.hist[c.st.n_hist - 1].glucose == 120 && c.st.hist[c.st.n_hist - 1].trend == 0);
+}
+
+/* ---- a save whose next reading is hours ahead heals itself ------------------------- */
+
+static void test_next_reading_ahead(void)
+{
+    static cgm_t c;
+    cgm_state_t st;
+    memset(&fk, 0, sizeof fk);
+    fk.now = 1800000000;
+    cgm_state_fresh(&st, CGM_G6, "81AB7Q", fk.now);
+    st.activated = fk.now - 3 * 86400;
+    st.session_start = st.activated;
+    st.warmup_done = st.activated;
+    st.next_n = (uint32_t)(3 * 86400 / 60); /* counted in minutes, as a build with a 1-minute interval would save it */
+    cgm_init(&c, &st, &fio);
+    run(&c, 1);
+    CHECK(c.st.n_hist == 1);
+    CHECK(c.st.next_n <= (uint32_t)(3 * 86400 / CGM_READING_INTERVAL) + 1);
+    run(&c, CGM_READING_INTERVAL);
+    CHECK(c.st.n_hist == 2 && c.st.hist[1].t > c.st.hist[0].t);
+}
+
 void test_cgm_all(void)
 {
     test_formats();
     test_g7();
     test_g6_passive();
     test_g6_active();
+    test_g6_codes();
     test_g6_slots();
     test_g6_force();
     test_g6_bounce_loop();
@@ -979,6 +1125,8 @@ void test_cgm_all(void)
     test_g6_xdrip_with_observer();
     test_g6_backfill_request();
     test_g6_battery_anubis();
+    test_fixed_wave();
+    test_next_reading_ahead();
     test_status();
     test_person();
 }
