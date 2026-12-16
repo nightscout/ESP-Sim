@@ -12,3 +12,6 @@ tools/o5golden/Sources/o5golden/Upstream/
 tools/o5golden/Package.resolved
 test/host/medtrum_log_tests
 test/host/medtrum_log_tests.dSYM/
+test/host/tandem_tests
+test/host/tandem_tests.dSYM/
+test/host/tandem_stdio
