@@ -1216,11 +1216,17 @@ static void cgm_link_up(uint16_t h, bool air)
         struct ble_gap_conn_desc d;
         security_air();
         air_peer_t p = {0};
-        if (ble_gap_conn_find(h, &d) == 0) {
+        bool found = ble_gap_conn_find(h, &d) == 0;
+        if (found) {
             p = air_peer(&d.peer_ota_addr);
         }
         if (!air_app_on_connect(slot, &p)) {
             ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
+        } else if (found && ble_addr_cmp(&d.peer_id_addr, &d.peer_ota_addr) != 0) {
+            /* A private address the controller resolved with a kept IRK: the
+             * bond rules see that central's identity before any pairing. */
+            air_peer_t id = air_peer(&d.peer_id_addr);
+            air_app_on_identity(slot, &id);
         }
         return;
     }
@@ -1256,6 +1262,14 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
          * CGM's old bond for it, never its pump bond, and go on. (For an Air,
          * air.c then decides whether the new pairing may keep the slot.) */
         struct ble_gap_conn_desc desc;
+        int rs = cgm_slot(event->repeat_pairing.conn_handle);
+        if (air && rs >= 0 && !air_app_pair_allowed(rs)) {
+            /* The rules refuse this pairing: keep the central's keys (the
+             * bond stays as it was) and end the link. */
+            ESP_LOGW(TAG, "CareSens Air: pairing again refused (bond slot rules): keys kept, hanging up");
+            ble_gap_terminate(event->repeat_pairing.conn_handle, BLE_ERR_AUTH_FAIL);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
         if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
             store_ns_force = 1;
             ble_store_util_delete_peer(&desc.peer_id_addr);

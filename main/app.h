@@ -66,6 +66,8 @@ bool air_app_on_connect(int slot, const air_peer_t *peer);
 void air_app_on_disconnect(int slot);
 void air_app_on_mtu(int slot, uint16_t mtu);
 void air_app_on_subscribe(int slot, air_chr_t chr, bool on);
+void air_app_on_identity(int slot, const air_peer_t *id);
+bool air_app_pair_allowed(int slot);
 bool air_app_may_pair(int slot, uint32_t *pin);
 void air_app_on_encrypted(int slot, const air_peer_t *id, bool authenticated);
 int air_app_on_write(int slot, air_chr_t chr, const uint8_t *p, size_t n);

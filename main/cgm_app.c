@@ -337,6 +337,18 @@ void air_app_on_subscribe(int slot, air_chr_t chr, bool on)
     LOCKED(air_on_subscribe(&air, slot, chr, on));
 }
 
+void air_app_on_identity(int slot, const air_peer_t *id)
+{
+    LOCKED(air_on_identity(&air, slot, id));
+}
+
+bool air_app_pair_allowed(int slot)
+{
+    bool ok;
+    LOCKED(ok = air_pair_allowed(&air, slot));
+    return ok;
+}
+
 bool air_app_may_pair(int slot, uint32_t *pin)
 {
     bool ok;

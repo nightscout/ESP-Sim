@@ -172,6 +172,8 @@ typedef struct {
     uint16_t notify;   /* 1 << air_chr_t */
     uint16_t mtu;
     air_peer_t peer;   /* the address it connected from */
+    air_peer_t id;     /* its identity, when the radio resolved that address with a kept IRK */
+    bool id_known;
     uint32_t req_last; /* C4 01's sequence number */
     int16_t info_pos;  /* sensor info being sent: next byte, -1 none */
     uint16_t send_left;
@@ -246,6 +248,13 @@ bool air_on_connect(air_t *a, int conn, const air_peer_t *peer); /* false: refus
 void air_on_disconnect(air_t *a, int conn);
 void air_on_mtu(air_t *a, int conn, uint16_t mtu);
 void air_on_subscribe(air_t *a, int conn, air_chr_t chr, bool on);
+/* The radio resolved the link's private address to a kept central's
+ * identity (its IRK is in the resolving list): the bond rules use that. */
+void air_on_identity(air_t *a, int conn, const air_peer_t *id);
+/* Whether the bond rules let this link's central pair now (logs a refusal;
+ * changes nothing). The radio asks it before dropping that central's own
+ * keys for a new pairing, so a refused pairing leaves the bond as it was. */
+bool air_pair_allowed(air_t *a, int conn);
 /* The PIN is about to be asked for: false means refuse the pairing now. */
 bool air_may_pair(air_t *a, int conn);
 /* The link is encrypted: id is the central's identity address, new_pairing
