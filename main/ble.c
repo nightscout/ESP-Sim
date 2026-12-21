@@ -968,52 +968,86 @@ static uint16_t adv_link(const struct ble_gap_event *event)
  * the bond the phone still holds. So the old bond is kept aside and written
  * back if the new pairing fails or the link closes first; a real pump keeps
  * its bond unless a new pairing completes. */
-static struct {
+typedef struct {
     bool held;
     uint16_t conn;
+    int ns; /* store namespace: 0 the pump's, 1 the CGM's */
     bool has_ours, has_theirs;
     struct ble_store_value_sec ours, theirs;
-} pump_repair;
+} repair_t;
 
-static void pump_repair_begin(uint16_t conn, const ble_addr_t *peer)
+static repair_t pump_repair, cgm_repair;
+
+static void repair_begin(repair_t *r, int ns, uint16_t conn, const ble_addr_t *peer)
 {
     union ble_store_key k = {0};
     k.sec.peer_addr = *peer;
-    memset(&pump_repair, 0, sizeof pump_repair);
-    store_ns_force = 0; /* the pump's bond only */
-    pump_repair.has_ours = ble_store_read_our_sec(&k.sec, &pump_repair.ours) == 0;
-    pump_repair.has_theirs = ble_store_read_peer_sec(&k.sec, &pump_repair.theirs) == 0;
+    memset(r, 0, sizeof *r);
+    r->ns = ns;
+    store_ns_force = ns; /* this device's bonds only */
+    r->has_ours = ble_store_read_our_sec(&k.sec, &r->ours) == 0;
+    r->has_theirs = ble_store_read_peer_sec(&k.sec, &r->theirs) == 0;
     ble_store_util_delete_peer(peer);
     store_ns_force = -1;
-    pump_repair.held = pump_repair.has_ours || pump_repair.has_theirs;
-    pump_repair.conn = conn;
+    r->held = r->has_ours || r->has_theirs;
+    r->conn = conn;
+}
+
+/* The new pairing ended: kept (ok) or the old bond written back. Returns
+ * whether a bond was held for this link. */
+static bool repair_end(repair_t *r, uint16_t conn, bool ok)
+{
+    if (!r->held || r->conn != conn) {
+        return false;
+    }
+    r->held = false;
+    if (ok) {
+        return true;
+    }
+    store_ns_force = r->ns;
+    if (r->has_ours) {
+        ble_store_write_our_sec(&r->ours);
+    }
+    if (r->has_theirs) {
+        ble_store_write_peer_sec(&r->theirs);
+    }
+    store_ns_force = -1;
+    if (r->has_theirs && r->theirs.irk_present) {
+        ble_hs_pvcy_add_entry(r->theirs.peer_addr.val, r->theirs.peer_addr.type, r->theirs.irk);
+    }
+    return true;
+}
+
+static void pump_repair_begin(uint16_t conn, const ble_addr_t *peer)
+{
+    repair_begin(&pump_repair, 0, conn, peer);
     ESP_LOGI(TAG, "a phone pairs with the pump again: its old bond kept aside until the new one completes");
 }
 
-/* The new pairing ended: kept (ok) or the old bond written back. */
 static void pump_repair_end(uint16_t conn, bool ok)
 {
-    if (!pump_repair.held || pump_repair.conn != conn) {
-        return;
+    if (repair_end(&pump_repair, conn, ok)) {
+        if (ok) {
+            ESP_LOGI(TAG, "the new pump bond completed: the old one stays forgotten");
+        } else {
+            ESP_LOGI(TAG, "the new pump pairing did not complete: the old bond is back");
+        }
     }
-    pump_repair.held = false;
-    if (ok) {
-        ESP_LOGI(TAG, "the new pump bond completed: the old one stays forgotten");
-        return;
+}
+
+/* The CGM's: a central bonded to the simulated Air pairs again. Its old
+ * keys stay aside until the Air's rules accept the new pairing (air.c): a
+ * pairing that fails, is refused after the PIN, or is left unfinished gives
+ * the central back the bond it had. */
+static void cgm_repair_end(uint16_t conn, bool ok)
+{
+    if (repair_end(&cgm_repair, conn, ok)) {
+        if (ok) {
+            ESP_LOGI(TAG, "the new CGM bond completed: the old one stays forgotten");
+        } else {
+            ESP_LOGI(TAG, "the new CGM pairing did not complete: the old bond is back");
+        }
     }
-    store_ns_force = 0;
-    if (pump_repair.has_ours) {
-        ble_store_write_our_sec(&pump_repair.ours);
-    }
-    if (pump_repair.has_theirs) {
-        ble_store_write_peer_sec(&pump_repair.theirs);
-    }
-    store_ns_force = -1;
-    if (pump_repair.has_theirs && pump_repair.theirs.irk_present) {
-        ble_hs_pvcy_add_entry(pump_repair.theirs.peer_addr.val, pump_repair.theirs.peer_addr.type,
-                              pump_repair.theirs.irk);
-    }
-    ESP_LOGI(TAG, "the new pump pairing did not complete: the old bond is back");
 }
 
 static void pod_link_up(uint16_t h)
@@ -1168,9 +1202,11 @@ static void air_gap_event(struct ble_gap_event *event)
              * this sensor's. It may pair again: that is a device change. */
             ESP_LOGW(TAG, "CareSens Air link %d: encryption failed (%d): the central must pair again", slot,
                      event->enc_change.status);
+            cgm_repair_end(event->enc_change.conn_handle, false);
         } else if (ble_gap_conn_find(event->enc_change.conn_handle, &d) == 0) {
             air_peer_t id = air_peer(&d.peer_id_addr);
-            air_app_on_encrypted(slot, &id, d.sec_state.authenticated);
+            bool kept = air_app_on_encrypted(slot, &id, d.sec_state.authenticated);
+            cgm_repair_end(event->enc_change.conn_handle, kept);
         }
         break;
     case BLE_GAP_EVENT_MTU:
@@ -1216,11 +1252,17 @@ static void cgm_link_up(uint16_t h, bool air)
         struct ble_gap_conn_desc d;
         security_air();
         air_peer_t p = {0};
-        if (ble_gap_conn_find(h, &d) == 0) {
+        bool found = ble_gap_conn_find(h, &d) == 0;
+        if (found) {
             p = air_peer(&d.peer_ota_addr);
         }
         if (!air_app_on_connect(slot, &p)) {
             ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
+        } else if (found && ble_addr_cmp(&d.peer_id_addr, &d.peer_ota_addr) != 0) {
+            /* A private address the controller resolved with a kept IRK: the
+             * bond rules see that central's identity before any pairing. */
+            air_peer_t id = air_peer(&d.peer_id_addr);
+            air_app_on_identity(slot, &id);
         }
         return;
     }
@@ -1256,12 +1298,18 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
          * CGM's old bond for it, never its pump bond, and go on. (For an Air,
          * air.c then decides whether the new pairing may keep the slot.) */
         struct ble_gap_conn_desc desc;
-        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
-            store_ns_force = 1;
-            ble_store_util_delete_peer(&desc.peer_id_addr);
-            store_ns_force = -1;
+        int rs = cgm_slot(event->repeat_pairing.conn_handle);
+        if (air && rs >= 0 && !air_app_pair_allowed(rs)) {
+            /* The rules refuse this pairing: keep the central's keys (the
+             * bond stays as it was) and end the link. */
+            ESP_LOGW(TAG, "CareSens Air: pairing again refused (bond slot rules): keys kept, hanging up");
+            ble_gap_terminate(event->repeat_pairing.conn_handle, BLE_ERR_AUTH_FAIL);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
-        ESP_LOGI(TAG, "a device pairs with the CGM again: its old CGM bond forgotten");
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            repair_begin(&cgm_repair, 1, event->repeat_pairing.conn_handle, &desc.peer_id_addr);
+        }
+        ESP_LOGI(TAG, "a device pairs with the CGM again: its old CGM bond kept aside until the new one is accepted");
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
     case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -1288,6 +1336,7 @@ static int cgm_gap_event(struct ble_gap_event *event, void *arg)
         } else {
             ESP_LOGI(TAG, "CGM link %d closed (reason 0x%x)", slot, event->disconnect.reason);
         }
+        cgm_repair_end(event->disconnect.conn.conn_handle, false);
         if (slot >= 0) {
             cgm_conns[slot] = BLE_HS_CONN_HANDLE_NONE;
         }

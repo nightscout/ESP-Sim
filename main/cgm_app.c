@@ -337,6 +337,18 @@ void air_app_on_subscribe(int slot, air_chr_t chr, bool on)
     LOCKED(air_on_subscribe(&air, slot, chr, on));
 }
 
+void air_app_on_identity(int slot, const air_peer_t *id)
+{
+    LOCKED(air_on_identity(&air, slot, id));
+}
+
+bool air_app_pair_allowed(int slot)
+{
+    bool ok;
+    LOCKED(ok = air_pair_allowed(&air, slot));
+    return ok;
+}
+
 bool air_app_may_pair(int slot, uint32_t *pin)
 {
     bool ok;
@@ -344,9 +356,11 @@ bool air_app_may_pair(int slot, uint32_t *pin)
     return ok;
 }
 
-void air_app_on_encrypted(int slot, const air_peer_t *id, bool authenticated)
+bool air_app_on_encrypted(int slot, const air_peer_t *id, bool authenticated)
 {
-    LOCKED(air_on_encrypted(&air, slot, id, authenticated, false));
+    air_bond_t b;
+    LOCKED(b = air_on_encrypted(&air, slot, id, authenticated, false));
+    return b < AIR_REFUSE_LIMIT;
 }
 
 int air_app_on_write(int slot, air_chr_t chr, const uint8_t *p, size_t n)

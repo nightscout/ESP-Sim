@@ -715,17 +715,40 @@ static void remember_previous(air_t *a, const air_peer_t *p)
     st->prev[st->n_prev++] = *p;
 }
 
-bool air_may_pair(air_t *a, int conn)
+void air_on_identity(air_t *a, int conn, const air_peer_t *id)
+{
+    if (conn < 0 || conn >= AIR_CONNS || !a->conn[conn].used || !id) {
+        return;
+    }
+    air_conn_t *k = &a->conn[conn];
+    k->id = *id;
+    k->id_known = true;
+    logf_(a, "link %d: ..%02X resolved to the identity ..%02X", conn, k->peer.val[0], id->val[0]);
+}
+
+/* Who the central is before any pairing: its identity if the radio resolved
+ * its address, otherwise only the address it connected from. */
+static const air_peer_t *link_peer(const air_conn_t *k)
+{
+    return k->id_known ? &k->id : &k->peer;
+}
+
+bool air_pair_allowed(air_t *a, int conn)
 {
     if (conn < 0 || conn >= AIR_CONNS || !a->conn[conn].used) {
         return false;
     }
-    a->conn[conn].pairing = true;
     const air_state_t *st = &a->st;
-    const air_peer_t *p = &a->conn[conn].peer;
-    /* Only what is certain from the address it connected from; the identity
-     * check runs again once the pairing is done (air_on_encrypted). */
-    if (st->bonded && !same_peer(p, &st->peer)) {
+    const air_peer_t *p = link_peer(&a->conn[conn]);
+    /* Only what is certain before the pairing; the identity check runs again
+     * once it is done (air_on_encrypted). */
+    if (st->bonded && same_peer(p, &st->peer)) {
+        if (st->same_repair_counts && st->changes_used >= st->device_changes) {
+            logf_(a, "pairing refused: the bond holder pairing again would use a change (%u of %u used)",
+                  st->changes_used, st->device_changes);
+            return false;
+        }
+    } else if (st->bonded) {
         if (st->refuse_previous && was_previous(a, p)) {
             logf_(a, "pairing refused: ..%02X held the bond before (switching back fails)", p->val[0]);
             return false;
@@ -736,7 +759,16 @@ bool air_may_pair(air_t *a, int conn)
             return false;
         }
     }
-    logf_(a, "pairing: the PIN is %06u", (unsigned)st->pin);
+    return true;
+}
+
+bool air_may_pair(air_t *a, int conn)
+{
+    if (!air_pair_allowed(a, conn)) {
+        return false;
+    }
+    a->conn[conn].pairing = true;
+    logf_(a, "pairing: the PIN is %06u", (unsigned)a->st.pin);
     return true;
 }
 

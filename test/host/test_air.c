@@ -419,6 +419,58 @@ static void test_burst(void)
     CHECK(strstr(out, "\"burstSecond\":") != NULL);
 }
 
+/* A phone pairs from a private address, with its public address as its
+ * identity, and later comes back from another private address. Bench,
+ * 2026-12-16: the radio had resolved the new address with the kept IRK, but
+ * the rules looked only at the address, so the holder pairing again once the
+ * change was used was refused as a stranger, and its keys were already gone. */
+static void test_private_holder(void)
+{
+    static const air_peer_t PUB = {0, {0xe0, 0x4e, 0x01, 0x02, 0x03, 0x04}};
+    static const air_peer_t RPA1 = {1, {0xd1, 0x11, 0x22, 0x33, 0x44, 0x55}};
+    static const air_peer_t RPA2 = {1, {0xc8, 0x66, 0x77, 0x88, 0x99, 0x4a}};
+    fresh();
+    air_set_rules(&A, 1, true, false, 1);
+    link_up(0, &RPA1);
+    CHECK(air_may_pair(&A, 0));
+    CHECK(air_on_encrypted(&A, 0, &PUB, true, true) == AIR_BOND_FIRST);
+    air_on_disconnect(&A, 0);
+    A.st.changes_used = 1; /* the one change is gone (another central took and gave it back) */
+
+    /* Unresolved, the new private address is a stranger: refused. */
+    link_up(0, &RPA2);
+    CHECK(!air_pair_allowed(&A, 0));
+    air_on_disconnect(&A, 0);
+    /* Resolved to the holder's identity: pairing again is allowed, and free. */
+    link_up(0, &RPA2);
+    air_on_identity(&A, 0, &PUB);
+    CHECK(air_pair_allowed(&A, 0));
+    CHECK(air_may_pair(&A, 0));
+    CHECK(air_on_encrypted(&A, 0, &PUB, true, true) == AIR_BOND_SAME);
+    CHECK(A.st.changes_used == 1 && memcmp(&A.st.peer, &PUB, sizeof PUB) == 0);
+    air_on_disconnect(&A, 0);
+
+    /* When pairing again uses a change and none is left: refused before
+     * anything changes (the radio keeps the holder's keys on this answer). */
+    air_set_rules(&A, 1, true, true, 1);
+    af.forgets = 0;
+    link_up(0, &RPA1);
+    air_on_identity(&A, 0, &PUB);
+    CHECK(!air_pair_allowed(&A, 0));
+    CHECK(!air_may_pair(&A, 0));
+    CHECK(A.st.bonded && A.st.changes_used == 1 && memcmp(&A.st.peer, &PUB, sizeof PUB) == 0);
+    CHECK(af.forgets == 0);
+    air_on_disconnect(&A, 0);
+    /* With a change left it is allowed, and uses it. */
+    air_set_rules(&A, 2, true, true, 1);
+    link_up(0, &RPA1);
+    air_on_identity(&A, 0, &PUB);
+    CHECK(air_may_pair(&A, 0));
+    CHECK(air_on_encrypted(&A, 0, &PUB, true, true) == AIR_BOND_CHANGE);
+    CHECK(A.st.changes_used == 2);
+    air_on_disconnect(&A, 0);
+}
+
 static void test_connections(void)
 {
     fresh();
@@ -1024,6 +1076,7 @@ void test_air_all(void)
     test_info_blob();
     test_identity();
     test_bond_rules();
+    test_private_holder();
     test_connections();
     test_advertising_recovers();
     test_burst();

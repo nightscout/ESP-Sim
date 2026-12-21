@@ -568,7 +568,9 @@ and its code; each is a panel setting so a test can try either way):
    refuses; the counter is in the sensor, not the vendor account.
 3. Switching back to an earlier central fails, even with changes left.
 4. The bond holder pairing again (it lost its keys) does not use a change
-   (setting: "uses a change").
+   (setting: "uses a change"). A holder that comes back from a new private
+   address is known before the pairing by the identity its kept IRK resolves
+   it to; a pairing the rules refuse leaves the holder's keys as they were.
 5. One central at a time (setting: two).
 6. A transmitter reset forgets the bond but not the counter.
 7. Records are only sent when asked (`C4 01`, `C5 01`), not pushed on a held
