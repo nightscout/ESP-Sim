@@ -356,9 +356,11 @@ bool air_app_may_pair(int slot, uint32_t *pin)
     return ok;
 }
 
-void air_app_on_encrypted(int slot, const air_peer_t *id, bool authenticated)
+bool air_app_on_encrypted(int slot, const air_peer_t *id, bool authenticated)
 {
-    LOCKED(air_on_encrypted(&air, slot, id, authenticated, false));
+    air_bond_t b;
+    LOCKED(b = air_on_encrypted(&air, slot, id, authenticated, false));
+    return b < AIR_REFUSE_LIMIT;
 }
 
 int air_app_on_write(int slot, air_chr_t chr, const uint8_t *p, size_t n)
