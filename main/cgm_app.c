@@ -74,7 +74,7 @@ static int64_t pump_insulin(void *ctx)
     }
     const dash_state_t *p = pod_state();
     if (!p) {
-        return 0; /* a Medtrum base: its delivery is not modelled */
+        return 0; /* a Medtrum base or a Tandem pump: its delivery is not modelled here */
     }
     int64_t now = (int64_t)time(NULL);
     if (pod_basal_last && p->paired && p->basal_active && !p->fault && p->reservoir > 0) {

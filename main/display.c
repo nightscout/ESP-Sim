@@ -86,6 +86,8 @@ static void gather(screen_info_t *info)
         ypso_app_display_status(s);
     } else if (pump_kind == PUMP_MEDTRUM) {
         medtrum_app_display_status(s);
+    } else if (pump_kind == PUMP_TANDEM) {
+        tandem_app_display_status(s);
     } else {
         pod_display_status(s);
     }

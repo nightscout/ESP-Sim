@@ -93,6 +93,7 @@ static const char *pump_name(uint8_t pump)
     switch (pump) {
     case PUMP_YPSO: return "YpsoPump";
     case PUMP_MEDTRUM: return "Medtrum patch";
+    case PUMP_TANDEM: return "Tandem pump";
     case PUMP_POD:
     default: return "Omnipod pod";
     }
