@@ -65,6 +65,14 @@ radio: radio_tests
 radio_tests: test_radio.c ../../main/adv_watch.c ../../main/adv_watch.h test.h
 	$(CC) $(BONDS_CFLAGS) -o $@ test_radio.c ../../main/adv_watch.c
 
+# Giving up on the saved network (main/wifi_fallback.c): pure C, plain cc.
+#   make -C test/host wifi
+wifi: wifi_tests
+	./wifi_tests
+
+wifi_tests: test_wifi.c ../../main/wifi_fallback.c ../../main/wifi_fallback.h test.h
+	$(CC) $(BONDS_CFLAGS) -o $@ test_wifi.c ../../main/wifi_fallback.c
+
 # The captive-portal decision: portable C and no mbedTLS, so plain cc.
 #   make -C test/host portal
 PORTAL_CFLAGS := -O1 -g -fsanitize=address,undefined -std=c11 -D_DEFAULT_SOURCE $(WARN) -I$(PORTAL)/include -I.
@@ -121,6 +129,6 @@ $(OUT)/libmbedcrypto.a: $(MBED_OBJS)
 	ar rcs $@ $^
 
 clean:
-	rm -f dash_tests medtrum_tests draw_tests serial_tests portal_tests dns_tests bond_tests radio_tests screen_tests tandem_tests tandem_stdio
+	rm -f dash_tests medtrum_tests draw_tests serial_tests portal_tests dns_tests bond_tests radio_tests wifi_tests screen_tests tandem_tests tandem_stdio
 
-.PHONY: test medtrum portal dns bonds radio screen tandem clean
+.PHONY: test medtrum portal dns bonds radio wifi screen tandem clean
