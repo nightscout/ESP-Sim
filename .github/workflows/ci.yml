@@ -79,6 +79,8 @@ jobs:
         run: make -C test/host bonds
       - name: Advertising watch
         run: make -C test/host radio
+      - name: Wi-Fi fallback
+        run: make -C test/host wifi
       - name: Status screen
         run: make -C test/host screen
 

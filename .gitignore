@@ -15,3 +15,5 @@ test/host/medtrum_log_tests.dSYM/
 test/host/tandem_tests
 test/host/tandem_tests.dSYM/
 test/host/tandem_stdio
+test/host/wifi_tests
+test/host/wifi_tests.dSYM/

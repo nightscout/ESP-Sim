@@ -3,9 +3,9 @@
  * (GET /status, POST /command) served from the board, plus POST /wifi.
  *
  * With a saved network the board joins it (and takes the time from NTP);
- * without one, or if joining fails, it runs its own access point. Its
- * password comes from the chip's MAC and is printed on the serial console,
- * so no credential is built into the firmware.
+ * without one, or while it cannot be joined (wifi_fallback.h), it runs its
+ * own access point. Its password is CONFIG_ESPSIM_AP_PASSWORD, printed on the
+ * serial console.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -24,6 +24,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "pages.h"
+#include "wifi_fallback.h"
 
 static const char *TAG = "panel";
 static dash_pod_t *the_pod;
@@ -48,11 +49,13 @@ static void on_time_sync(struct timeval *tv)
 }
 
 
-static int sta_failures;
+ESP_EVENT_DEFINE_BASE(PANEL_EVENT); /* the once-a-second tick */
+static wifi_fallback_t fallback;
 static bool ap_started;
 static bool sta_joined;
 static bool sntp_started;
 static char sta_ssid[33]; /* the saved network, "" if none */
+static wifi_config_t sta_cfg;
 
 void panel_ap_credentials(char ssid[33], char pass[17])
 {
@@ -64,67 +67,131 @@ void panel_ap_credentials(char ssid[33], char pass[17])
     snprintf(pass, 17, "%s", CONFIG_ESPSIM_AP_PASSWORD);
 }
 
-static void start_ap(void)
+static bool wifi_ok(esp_err_t err, const char *what)
 {
-    if (ap_started) {
-        return;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi: %s: %s", what, esp_err_to_name(err));
     }
-    ap_started = true;
+    return err == ESP_OK;
+}
+
+/* The access point alone, from a stopped radio: at boot, and when the station
+ * gave up. */
+static bool start_ap(void)
+{
     char ssid[33], pass[17];
     panel_ap_credentials(ssid, pass);
-    wifi_config_t ap = {0};
+    static wifi_config_t ap; /* the event loop's stack is small */
     memcpy(ap.ap.ssid, ssid, strlen(ssid));
     ap.ap.ssid_len = (uint8_t)strlen(ssid);
     memcpy(ap.ap.password, pass, strlen(pass));
     ap.ap.channel = 1;
     ap.ap.max_connection = 4;
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    wifi_mode_t mode;
-    esp_wifi_get_mode(&mode);
-    esp_wifi_set_mode(mode == WIFI_MODE_STA ? WIFI_MODE_APSTA : WIFI_MODE_AP);
-    esp_wifi_set_config(WIFI_IF_AP, &ap);
+    if (!wifi_ok(esp_wifi_set_mode(WIFI_MODE_AP), "access point mode") ||
+        !wifi_ok(esp_wifi_set_config(WIFI_IF_AP, &ap), "access point settings") ||
+        !wifi_ok(esp_wifi_start(), "starting the access point")) {
+        return false;
+    }
+    ap_started = true;
     dns_start();
     ESP_LOGW(TAG, "access point \"%s\", password \"%s\": control panel at http://192.168.4.1/, "
                   "Wi-Fi setup at http://192.168.4.1/setup", ssid, pass);
+    return true;
 }
 
+/* The station on the saved network: alone (WIFI_MODE_STA) or beside the access
+ * point (WIFI_MODE_APSTA). */
+static bool set_station(wifi_mode_t mode)
+{
+    return wifi_ok(esp_wifi_set_mode(mode), "station mode") &&
+           wifi_ok(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg), "station settings");
+}
+
+static int phones_on_ap(void)
+{
+    static wifi_sta_list_t list; /* static for the stack, as above */
+    return ap_started && esp_wifi_ap_get_sta_list(&list) == ESP_OK ? list.num : 0;
+}
+
+static void on_got_ip(const ip_event_got_ip_t *e)
+{
+    ESP_LOGW(TAG, "control panel at http://" IPSTR "/", IP2STR(&e->ip_info.ip));
+    if (!sntp_started) {
+        sntp_started = true;
+        esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        cfg.sync_cb = on_time_sync;
+        esp_netif_sntp_init(&cfg);
+    }
+}
+
+static void do_wifi(wifi_action_t action, int64_t now)
+{
+    switch (action) {
+    case WIFI_DO_CONNECT:
+        esp_wifi_connect();
+        break;
+    case WIFI_DO_START_AP:
+        ESP_LOGW(TAG, "could not join \"%s\" in %d s: the access point instead", sta_ssid,
+                 CONFIG_ESPSIM_WIFI_JOIN_TIMEOUT);
+        wifi_ok(esp_wifi_stop(), "stopping the station");
+        if (!start_ap()) {
+            /* Never neither: back to the station, then try this again. */
+            wifi_fallback_start(&fallback, CONFIG_ESPSIM_WIFI_JOIN_TIMEOUT, now);
+            esp_wifi_stop();
+            if (set_station(WIFI_MODE_STA)) {
+                wifi_ok(esp_wifi_start(), "starting the station");
+            }
+        }
+        break;
+    case WIFI_DO_START_TRY:
+        ESP_LOGI(TAG, "looking for \"%s\" again", sta_ssid);
+        set_station(WIFI_MODE_APSTA); /* STA_START follows, and connects */
+        break;
+    case WIFI_DO_END_TRY:
+        wifi_ok(esp_wifi_set_mode(WIFI_MODE_AP), "back to the access point alone");
+        break;
+    case WIFI_DO_STOP_AP:
+        /* An access point beside a station is the hardest case for sharing
+         * the one radio with Bluetooth. */
+        ESP_LOGW(TAG, "joined the saved network: the access point is off again");
+        wifi_ok(esp_wifi_set_mode(WIFI_MODE_STA), "access point off");
+        ap_started = false;
+        dns_stop();
+        break;
+    case WIFI_DO_NOTHING:
+    default:
+        break;
+    }
+}
+
+/* Everything that changes the Wi-Fi after boot runs here, on the event
+ * loop's task: no locks. */
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    int64_t now = esp_timer_get_time() / 1000000;
+    wifi_action_t action = WIFI_DO_NOTHING;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        action = fallback.phase == WIFI_OWN_AP ? WIFI_DO_NOTHING : WIFI_DO_CONNECT;
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        sta_joined = false;
-        if (++sta_failures == 5) {
-            ESP_LOGW(TAG, "could not join the saved network: starting the access point too");
-            start_ap();
-        }
-        esp_wifi_connect();
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STOP) {
-        if (ap_started) {
-            ap_started = false;
-            dns_stop();
-        }
+        action = wifi_fallback_disconnected(&fallback, now);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *e = data;
-        sta_failures = 0;
-        sta_joined = true;
-        if (ap_started) {
-            /* Joined again: the access point (started when joining failed)
-             * goes. It shares the one radio with Bluetooth, and an access
-             * point beside a station is the hardest case for coexistence. */
-            ESP_LOGW(TAG, "joined the saved network: the access point is off again");
-            esp_wifi_set_mode(WIFI_MODE_STA);
-            ap_started = false;
-            dns_stop();
+        action = wifi_fallback_got_ip(&fallback);
+        if (fallback.phase == WIFI_JOINED) {
+            on_got_ip(data);
         }
-        ESP_LOGW(TAG, "control panel at http://" IPSTR "/", IP2STR(&e->ip_info.ip));
-        if (!sntp_started) {
-            sntp_started = true;
-            esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-            cfg.sync_cb = on_time_sync;
-            esp_netif_sntp_init(&cfg);
-        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        action = wifi_fallback_lost_ip(&fallback, now);
+    } else if (base == PANEL_EVENT) {
+        action = wifi_fallback_tick(&fallback, phones_on_ap(), now);
     }
+    sta_joined = fallback.phase == WIFI_JOINED;
+    do_wifi(action, now);
+}
+
+static void wifi_tick(void *arg)
+{
+    esp_event_post(PANEL_EVENT, 0, NULL, 0, 0);
 }
 
 static void wifi_start(void)
@@ -135,22 +202,28 @@ static void wifi_start(void)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, NULL);
 
     char ssid[33] = {0}, pass[65] = {0};
-    if (store_load_wifi(ssid, pass)) {
-        wifi_config_t sta = {0};
-        memcpy(sta.sta.ssid, ssid, strlen(ssid));
-        memcpy(sta.sta.password, pass, strlen(pass));
-        snprintf(sta_ssid, sizeof sta_ssid, "%s", ssid);
-        esp_wifi_set_mode(WIFI_MODE_STA);
-        esp_wifi_set_config(WIFI_IF_STA, &sta);
-        ESP_LOGI(TAG, "joining \"%s\"", ssid);
-    } else {
-        start_ap();
+    if (!store_load_wifi(ssid, pass)) {
+        ESP_ERROR_CHECK(start_ap() ? ESP_OK : ESP_FAIL);
+        return;
     }
+    memcpy(sta_cfg.sta.ssid, ssid, strlen(ssid));
+    memcpy(sta_cfg.sta.password, pass, strlen(pass));
+    snprintf(sta_ssid, sizeof sta_ssid, "%s", ssid);
+    set_station(WIFI_MODE_STA);
+    ESP_LOGI(TAG, "joining \"%s\"", sta_ssid);
+    wifi_fallback_start(&fallback, CONFIG_ESPSIM_WIFI_JOIN_TIMEOUT, esp_timer_get_time() / 1000000);
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_wifi, NULL);
+    esp_event_handler_register(PANEL_EVENT, ESP_EVENT_ANY_ID, on_wifi, NULL);
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    esp_timer_handle_t tick;
+    const esp_timer_create_args_t args = {.callback = wifi_tick, .name = "wifi"};
+    ESP_ERROR_CHECK(esp_timer_create(&args, &tick));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(tick, 1000 * 1000));
 }
 
 bool panel_sta_joined(void)

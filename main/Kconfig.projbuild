@@ -23,6 +23,16 @@ config ESPSIM_AP_PASSWORD
         (WPA2). The same on every board built with it, and in the README:
         it keeps strangers from joining by accident, it is not a secret.
 
+config ESPSIM_WIFI_JOIN_TIMEOUT
+    int "Seconds to try the saved Wi-Fi network"
+    range 15 600
+    default 60
+    help
+        A board that has no address on its saved network after this long,
+        at boot or after losing it, runs its own access point instead. It
+        looks for the saved network again every 2 minutes while no phone is
+        on the access point.
+
 config ESPSIM_TANDEM_HISTORY
     int "Tandem pump: history records kept in memory"
     range 96 4000

@@ -167,6 +167,16 @@ Pair it from the app as a new Omnipod DASH pod.
   their MAC address, which their boot log shows.
 - In the panel's Wi-Fi card, save your network: the board restarts, joins it,
   takes the time from NTP and prints its address.
+- If the board cannot join the saved network for 60 seconds, at boot or after
+  losing it, it goes back to its own access point: the same name, password and
+  address as above. This covers a network that is not there, a wrong password,
+  and a network that gives the board no address. The time is
+  `ESPSIM_WIFI_JOIN_TIMEOUT` in `idf.py menuconfig`. The network stays saved,
+  and the board looks for it again every 2 minutes, for up to 20 seconds. When
+  it joins, the access point goes off. It does not look while a phone or
+  computer is on its access point, so that it does not cut that one off. To go
+  back sooner, leave the access point or restart the board; to use another
+  network, save it in the Wi-Fi card.
 
 The panel is the Go simulator's: set the reservoir, the pod's age, alerts and
 faults, and make the next command go unanswered to test the app's recovery.
@@ -259,7 +269,8 @@ patch: activate a new one from the app.
 
 ## Captive portal
 
-With no saved network (or after the saved one cannot be reached), the board
+With no saved network (or 60 seconds after the saved one cannot be joined, see
+[Using it](#using-it)), the board
 runs its own access point and answers the OS connectivity probes so the phone
 shows the setup sheet:
 
@@ -378,6 +389,7 @@ the Tandem pump's codec from faketandem and runs the C pump against it.
 | Tandem | `make -C test/host tandem` | The Tandem pump: every generated message against faketandem's Go types, framing, pairing, and faketandem's answers to 27 recorded sessions |
 | Captive portal | `make -C test/host portal` | The portal decision matrix: Apple/Android/Windows probes, `/fwlink`, root and cookie, `/setup`, methods, NULL inputs |
 | Bonds | `make -C test/host bonds` | Which bonds a pump or CGM swap forgets: one half only, each device once, the mark taken off |
+| Wi-Fi fallback | `make -C test/host wifi` | When the board gives up on its saved network for its own access point, and when it looks again |
 | DNS | `make -C test/host dns` | The DNS answer builder: compression pointer, trailing dot, non-A, truncated query, echoed id |
 | Screen | `make -C test/host screen` | The status screen's picture: the lines, the turns, scrolling, pairing codes (`SHOW=1` prints the frames) |
 

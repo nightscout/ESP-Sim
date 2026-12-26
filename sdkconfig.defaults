@@ -44,6 +44,9 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+# The event loop's task switches the Wi-Fi over (main/panel.c) and logs it;
+# the default is 2304.
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
 
 # The YpsoPump: XChaCha20-Poly1305 on the pump's traffic
 CONFIG_MBEDTLS_CHACHA20_C=y
