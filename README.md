@@ -538,26 +538,18 @@ code (GPL-3.0-or-later: `AirGattCallback.java` and `air/{air.hpp,java.cpp}`),
 which is the app side; the simulator is its mirror. Nothing here was compared
 with a real sensor.
 
-It was also checked against the vendor's own Android app (1.2.18) by reading
-its decompiled code; nothing of it was run, and none of its code or keys is
-here. That is again the app's side only. Where the two differ, the simulator
-now gives what the vendor app accepts:
+Three details an app may rely on:
 
-- the `C0 01` answer is 41 bytes from software 1.5 and 30 before it (the app
-  reads that far; the bytes past the key check are ones it only logs, zero
-  here);
+- the `C0 01` answer is 41 bytes from software 1.5 and 30 before it (the
+  bytes past the key check are zero here);
 - the sensor info's library version (byte 71) is 2: from 2 an app keeps the
-  first 72, 157 and 205 bytes of the three payloads, and above 2 the vendor
-  app asks for an app update and hangs up;
+  first 72, 157 and 205 bytes of the three payloads;
 - the sensor info's advertising interval and duration (bytes 57 and 59), age
-  and allowed list carry the vendor app's own defaults (300, 10, 18, 1). The
-  app stores them and acts on none; their units are not stated, and a real
-  sensor's values are not known here.
+  and allowed list are 300, 10, 18 and 1. Their units are not known here, and
+  nor are a real sensor's values.
 
-The vendor app says nothing about when the sensor advertises; the burst above
-comes from the bench scan. The simulator still does not pass for a sensor to
-the vendor app, on purpose: its manufacturer string and model are its own
-(the app wants `i-SENS`).
+When the sensor advertises (the burst above) comes from the bench scan. The
+simulator's manufacturer string and model are its own, not a sensor's.
 
 - **GATT:** three services (`7bda`, `9a20`, `9dc2`) and Juggluco's ten
   characteristics: seven strings (serial, software revision "1.5" and so on),
@@ -579,8 +571,7 @@ the vendor app, on purpose: its manufacturer string and model are its own
   `C4 01` record count after a sequence number, then `C5 01` records; `CC 02`
   sensor ended; `CD 02` transmitter reset.
 - **Records:** one every 5 minutes, each 30 raw ADC values (10 s apart), the
-  sequence number, the sensor's clock, a made-up battery (a raw value the
-  vendor app reads as about 6.3 V, well above its low-battery limit) and
+  sequence number, the sensor's clock, a made-up battery (a raw value, well clear of low) and
   temperature. The
   last 12 hours (144 records) are kept and served from any sequence number.
   If the board was off, the gap is filled at the current value, as a sensor

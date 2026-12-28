@@ -201,8 +201,8 @@ void air_info_blob(const air_state_t *st, bool corrupt, uint8_t out[AIR_INFO_LEN
     memcpy(out + 47, "991231", 6); /* expiration */
     put16(out + 53, 7200);         /* stabilizationInterval */
     put16(out + 55, AIR_INTERVAL); /* cgmDataInterval */
-    /* The next four are the vendor app 1.2.18's own defaults for these fields
-     * (it stores them and acts on none; their units are not stated). */
+    /* The next four: an app stores them and acts on none; their units are not
+     * known here. */
     put16(out + 57, 300);          /* bleAdvInterval */
     out[59] = 10;                  /* bleAdvDuration */
     out[60] = 18;                  /* age */
@@ -210,8 +210,7 @@ void air_info_blob(const air_state_t *st, bool corrupt, uint8_t out[AIR_INFO_LEN
     putf(out + 63, 500.0f);        /* maxGlucose */
     putf(out + 67, 40.0f);         /* minGlucose */
     /* mCLibraryVersion: 2. From 2 an app takes the 72 + 157 + 205 bytes
-     * (air_info_chunks); above 2 the vendor app 1.2.18 asks for an app update
-     * and hangs up. */
+     * (air_info_chunks). */
     out[71] = 2;
     for (int i = 72; i < AIR_INFO_LEN - 2; i++) {
         out[i] = (uint8_t)(i * 7);
@@ -277,9 +276,7 @@ size_t air_record_frame(const air_state_t *st, const air_rec_t *r, uint8_t out[A
     put32(out + 8, 0);
     put32(out + 12, r->seq);
     put32(out + 16, r->t);
-    /* Battery, a raw 12-bit reading (made up). The vendor app 1.2.18 reads it
-     * as raw / 4095 x 8.6 V and ends the sensor after three records at or
-     * under 2.6 V (about 1238): 3000 is about 6.3 V. */
+    /* Battery, a raw 12-bit reading (made up), well clear of low. */
     put16(out + 20, 3000);
     put16(out + 22, 3350); /* 33.50 C */
     for (int i = 0; i < AIR_SAMPLES; i++) {
@@ -916,8 +913,8 @@ static void app_info(air_t *a, int c, const uint8_t *p, size_t n, int64_t now)
     put16(f + 11, 10000);   /* AdcInterval: 10 s, in ms (Juggluco compares /5000 in seconds) */
     f[30] = 0;              /* QcResultFlag */
     f[31] = check;          /* KeyCheckResult (read from software 1.5) */
-    /* From software 1.5 the vendor app 1.2.18 reads on to byte 40 (values it
-     * only logs: zero here); before 1.5 the answer ends at byte 29. */
+    /* From software 1.5 the answer runs to byte 40 (zero past the key check);
+     * before 1.5 it ends at byte 29. */
     send(a, c, AIR_CHR_CONTROL, f, st->sw >= 15 ? AIR_APPINFO_LEN : AIR_APPINFO_LEN_OLD);
 }
 

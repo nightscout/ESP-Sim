@@ -57,7 +57,7 @@ static inline bool air_chr_secure(air_chr_t c)
 #define AIR_INTERVAL 300     /* seconds per record */
 #define AIR_RECORD_LEN 84    /* C5 01 */
 #define AIR_INFO_LEN 726     /* the sensor info, C2 01..02 payloads, the CRC in its last 2 bytes */
-#define AIR_APPINFO_LEN 41   /* C0 01 answer from software 1.5: the vendor app 1.2.18 reads all 41 */
+#define AIR_APPINFO_LEN 41   /* C0 01 answer from software 1.5 */
 #define AIR_APPINFO_LEN_OLD 30 /* C0 01 answer before software 1.5: no QC, key check or what follows */
 #define AIR_HANDSHAKE_LEN 35 /* C0 03, both ways */
 #define AIR_AUTH_LEN 18      /* C0 01 from the app, fw 1.4 and later: C0 01 + 16 bytes */
