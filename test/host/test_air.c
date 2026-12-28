@@ -199,7 +199,9 @@ static void test_info_blob(void)
     uint16_t crc = (uint16_t)(b[AIR_INFO_LEN - 2] << 8 | b[AIR_INFO_LEN - 1]);
     CHECK(air_crc16(b, AIR_INFO_LEN - 2) == crc);
     CHECK(memcmp(b + 35, SERIAL, 12) == 0); /* sensor_id */
-    CHECK(b[71] >= 2);                        /* mCLibraryVersion: Juggluco reads the rest from 2 */
+    CHECK(b[71] == 2);                        /* mCLibraryVersion: the rest is read from 2; the vendor app refuses above 2 */
+    /* The vendor app's own defaults for the fields it only stores. */
+    CHECK(le16(b + 53) == 7200 && le16(b + 57) == 300 && b[59] == 10 && b[60] == 18 && le16(b + 61) == 1);
     CHECK(le16(b + 55) == AIR_INTERVAL);
     air_info_blob(&st, true, b);
     CHECK(air_crc16(b, AIR_INFO_LEN - 2) != (uint16_t)(b[AIR_INFO_LEN - 2] << 8 | b[AIR_INFO_LEN - 1]));
@@ -570,6 +572,9 @@ static void test_app_info(void)
     A.st.sw = 13;
     write(0, AIR_CHR_CONTROL, "c001102700000000010000");
     CHECK(A.key_check == AIR_KEY_LEGACY && af.n_sent == 1);
+    /* Before software 1.5 the answer stops before the QC and key-check bytes;
+     * from 1.5 it is the 41 bytes the vendor app reads. */
+    CHECK(af.sent[0].n == AIR_APPINFO_LEN_OLD && AIR_APPINFO_LEN_OLD == 30 && AIR_APPINFO_LEN == 41);
 }
 
 static void test_start_and_time(void)
