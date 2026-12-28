@@ -199,7 +199,9 @@ static void test_info_blob(void)
     uint16_t crc = (uint16_t)(b[AIR_INFO_LEN - 2] << 8 | b[AIR_INFO_LEN - 1]);
     CHECK(air_crc16(b, AIR_INFO_LEN - 2) == crc);
     CHECK(memcmp(b + 35, SERIAL, 12) == 0); /* sensor_id */
-    CHECK(b[71] >= 2);                        /* mCLibraryVersion: Juggluco reads the rest from 2 */
+    CHECK(b[71] == 2);                        /* mCLibraryVersion: the rest is read from 2; the vendor app refuses above 2 */
+    /* The vendor app's own defaults for the fields it only stores. */
+    CHECK(le16(b + 53) == 7200 && le16(b + 57) == 300 && b[59] == 10 && b[60] == 18 && le16(b + 61) == 1);
     CHECK(le16(b + 55) == AIR_INTERVAL);
     air_info_blob(&st, true, b);
     CHECK(air_crc16(b, AIR_INFO_LEN - 2) != (uint16_t)(b[AIR_INFO_LEN - 2] << 8 | b[AIR_INFO_LEN - 1]));
@@ -374,6 +376,26 @@ static void test_burst(void)
     int sec = air_burst_second(&A.st);
     CHECK(sec >= 0 && sec < AIR_BURST_PERIOD);
     CHECK(air_burst_second(&st) == sec); /* fixed per sensor */
+    /* The burst's second is the second the records are made at: a record made
+     * on its tick is in the store when that minute's burst begins, and its
+     * time is the burst's first second (the sensor's clock set, as an app's
+     * time sync leaves it). */
+    CHECK(sec == (int)(A.st.activated % AIR_BURST_PERIOD));
+    A.st.clock_synced = true;
+    for (uint32_t seq = 1; seq <= 3; seq++) {
+        af.now = A.st.activated + (int64_t)(seq - 1) * 300;
+        air_add_reading(&A, seq, 120); /* the glucose model's reading, due now */
+        air_tick(&A);
+        CHECK(af.advertising);
+        CHECK(A.st.n_rec == seq && A.st.rec[seq - 1].t == (uint32_t)af.now);
+        af.now--; /* and not a second before it */
+        air_tick(&A);
+        CHECK(!af.advertising);
+    }
+    /* Another start, another second: not a property of the address. */
+    air_state_t later = A.st;
+    later.activated += 17;
+    CHECK(air_burst_second(&later) == (sec + 17) % AIR_BURST_PERIOD);
     /* Start just after a burst: two minutes give two bursts of 5 ticks. */
     af.now = 1700000040 - (1700000040 % 60) + sec + AIR_BURST_LEN;
     int on_ticks = 0, starts = 0;
@@ -550,6 +572,9 @@ static void test_app_info(void)
     A.st.sw = 13;
     write(0, AIR_CHR_CONTROL, "c001102700000000010000");
     CHECK(A.key_check == AIR_KEY_LEGACY && af.n_sent == 1);
+    /* Before software 1.5 the answer stops before the QC and key-check bytes;
+     * from 1.5 it is the 41 bytes the vendor app reads. */
+    CHECK(af.sent[0].n == AIR_APPINFO_LEN_OLD && AIR_APPINFO_LEN_OLD == 30 && AIR_APPINFO_LEN == 41);
 }
 
 static void test_start_and_time(void)
@@ -947,6 +972,20 @@ static void test_replay_loader(void)
           e.cal == AIR_CAL_WARM_UP);
     CHECK(air_replay_expected(&r, 2, &e) && e.kind == AIR_EXP_ABOVE && e.cal == AIR_CAL_ALLOWED);
     CHECK(!air_replay_expected(&r, 0, &e) && !air_replay_expected(&r, RP_COUNT + 1, &e));
+    /* A panel shows the recording's value for the newest record, not the
+     * glucose model's (120 here); nothing of the kind when not replaying. */
+    char shown[24];
+    static air_replay_t rs;
+    fresh();
+    CHECK(!air_shown_now(&A, shown, sizeof shown));
+    CHECK(air_replay_open(&rs, v2, n2));
+    air_set_replay_data(&A, &rs);
+    CHECK(air_start_replay(&A, 2));
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "no record yet") == 0);
+    air_add_reading(&A, 2, 120);
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "101 mg/dL") == 0);
+    air_add_reading(&A, 3, 120);
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "above range") == 0);
     CHECK(!air_replay_open(&r, v2, n2 - 1)); /* the expected block cut short */
     CHECK(!air_replay_open(&r, v2, n));      /* a version 2 header with no expected block */
     CHECK(strcmp(air_cal_name(AIR_CAL_NOT_STEADY), "not now: not steady") == 0);
@@ -967,6 +1006,10 @@ static void test_replay(void)
     CHECK(A.st.n_rec == 0);
     air_add_reading(&A, 11, 120);
     CHECK(A.st.n_rec == 10 && A.st.rec[0].seq == 1 && A.st.rec[9].seq == 10);
+    /* What a panel shows for a replaying Air: never the glucose model's 120.
+     * This version 1 recording does not say what an app should show. */
+    char shown[24];
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "not in the recording") == 0);
     CHECK(A.st.rec[0].t == (uint32_t)(A.st.activated + 300) && A.st.rec[9].t == (uint32_t)(A.st.activated + 3000));
     /* The sensor info: the recording's 434 bytes first, so the 72/157/205
      * copy rebuilds them; then a good CRC. */

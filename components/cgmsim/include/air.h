@@ -57,7 +57,8 @@ static inline bool air_chr_secure(air_chr_t c)
 #define AIR_INTERVAL 300     /* seconds per record */
 #define AIR_RECORD_LEN 84    /* C5 01 */
 #define AIR_INFO_LEN 726     /* the sensor info, C2 01..02 payloads, the CRC in its last 2 bytes */
-#define AIR_APPINFO_LEN 32   /* C0 01 answer */
+#define AIR_APPINFO_LEN 41   /* C0 01 answer from software 1.5: the vendor app 1.2.18 reads all 41 */
+#define AIR_APPINFO_LEN_OLD 30 /* C0 01 answer before software 1.5: no QC, key check or what follows */
 #define AIR_HANDSHAKE_LEN 35 /* C0 03, both ways */
 #define AIR_AUTH_LEN 18      /* C0 01 from the app, fw 1.4 and later: C0 01 + 16 bytes */
 #define AIR_KEY_LEN 32       /* the vendor app key: AES-256 */
@@ -204,11 +205,14 @@ typedef struct {
      * the board's pump. A real Air is a radio of its own. */
     bool hang_up;
     /* Advertise as the sensor does (default on): one connectable burst of
-     * AIR_BURST_LEN s each minute, at the same second (air_burst_second),
-     * and none while a link is up. Bench 2026-12-07 (rockit driver package
-     * AIR-FIRST-READING): a worn sensor, scanned for 45 minutes, advertised
-     * once a minute for 4.2-4.9 s, starting within +/-0.25 s of the same
-     * second. Off: advertise whenever there is room for a link (as before). */
+     * AIR_BURST_LEN s each minute, at the second its records are made
+     * (air_burst_second), and none while a link is up. Bench 2026-12-07
+     * (rockit driver package AIR-FIRST-READING): a worn sensor, scanned for
+     * 45 minutes, advertised once a minute for 4.2-4.9 s, starting within
+     * +/-0.25 s of the same second; its records fell on that second, the
+     * burst about half a second after. So a record can be read in the burst
+     * of the minute it is made in. Off: advertise whenever there is room for
+     * a link (as before). */
     bool burst;
     air_bond_t last_bond;
     int64_t last_bond_t;
@@ -274,8 +278,8 @@ void air_set_behaviour(air_t *a, uint8_t sw, uint8_t accept, bool push_held, uin
 void air_set_hang_up(air_t *a, bool on);
 /* Advertise in a burst once a minute, as the sensor does (on), or always. */
 void air_set_burst(air_t *a, bool on);
-/* The second of the minute (0-59) this sensor's burst starts at: fixed per
- * sensor, from its address. */
+/* The second of the minute (0-59) this sensor's burst starts at: the second
+ * its records are made at, fixed for a sensor from its start. */
 int air_burst_second(const air_state_t *st);
 void air_forget_bond(air_t *a, bool reset_changes); /* the slot empties (and the counter, if asked) */
 /* The recorded session this firmware carries (NULL: none). */
@@ -287,6 +291,13 @@ bool air_start_replay(air_t *a, uint16_t ahead);
 bool air_replaying(const air_t *a);
 void air_reset(air_t *a);                           /* CD 02 to the link, and the bond forgotten */
 size_t air_status_json(const air_t *a, char *out, size_t cap); /* an object, no key material */
+/* What this Air is sending, in words, while it replays a recording: what an
+ * app's calculation should show for the newest record ("261 mg/dL", "below
+ * range", ...), or "not in the recording". False when it is not replaying:
+ * then the glucose model's value is what the raw values are made from. A
+ * panel or screen shows this in place of the model's glucose, which a replay
+ * does not send. */
+bool air_shown_now(const air_t *a, char *out, size_t cap);
 const char *air_bond_name(air_bond_t b);
 
 /* ---- exposed for tests ------------------------------------------------------ */

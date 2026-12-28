@@ -201,13 +201,18 @@ void air_info_blob(const air_state_t *st, bool corrupt, uint8_t out[AIR_INFO_LEN
     memcpy(out + 47, "991231", 6); /* expiration */
     put16(out + 53, 7200);         /* stabilizationInterval */
     put16(out + 55, AIR_INTERVAL); /* cgmDataInterval */
-    put16(out + 57, 1000);         /* bleAdvInterval */
-    out[59] = 60;                  /* bleAdvDuration */
-    out[60] = 0;                   /* age */
-    put16(out + 61, 0);            /* allowedList */
+    /* The next four are the vendor app 1.2.18's own defaults for these fields
+     * (it stores them and acts on none; their units are not stated). */
+    put16(out + 57, 300);          /* bleAdvInterval */
+    out[59] = 10;                  /* bleAdvDuration */
+    out[60] = 18;                  /* age */
+    put16(out + 61, 1);            /* allowedList */
     putf(out + 63, 500.0f);        /* maxGlucose */
     putf(out + 67, 40.0f);         /* minGlucose */
-    out[71] = 3;                   /* mCLibraryVersion */
+    /* mCLibraryVersion: 2. From 2 an app takes the 72 + 157 + 205 bytes
+     * (air_info_chunks); above 2 the vendor app 1.2.18 asks for an app update
+     * and hangs up. */
+    out[71] = 2;
     for (int i = 72; i < AIR_INFO_LEN - 2; i++) {
         out[i] = (uint8_t)(i * 7);
     }
@@ -272,7 +277,10 @@ size_t air_record_frame(const air_state_t *st, const air_rec_t *r, uint8_t out[A
     put32(out + 8, 0);
     put32(out + 12, r->seq);
     put32(out + 16, r->t);
-    put16(out + 20, 3000); /* battery, mV (made up) */
+    /* Battery, a raw 12-bit reading (made up). The vendor app 1.2.18 reads it
+     * as raw / 4095 x 8.6 V and ends the sensor after three records at or
+     * under 2.6 V (about 1238): 3000 is about 6.3 V. */
+    put16(out + 20, 3000);
     put16(out + 22, 3350); /* 33.50 C */
     for (int i = 0; i < AIR_SAMPLES; i++) {
         put16(out + 24 + 2 * i, air_adc(r, i));
@@ -357,11 +365,11 @@ static bool session_over(const air_t *a)
 
 int air_burst_second(const air_state_t *st)
 {
-    unsigned h = 0;
-    for (int i = 0; i < 6; i++) {
-        h = h * 31u + st->addr[i];
-    }
-    return (int)(h % AIR_BURST_PERIOD);
+    /* The second its records are made at (air.c's store: the start plus a
+     * whole number of 5 minutes), so a record is there when its minute's
+     * burst begins. */
+    int64_t s = st->activated % AIR_BURST_PERIOD;
+    return (int)(s < 0 ? s + AIR_BURST_PERIOD : s);
 }
 
 /* Inside this sensor's advertising burst at now (s), or not in burst mode. */
@@ -548,6 +556,21 @@ static const char *exp_words(const air_replay_exp_t *e, char *out, size_t cap)
         break;
     }
     return out;
+}
+
+bool air_shown_now(const air_t *a, char *out, size_t cap)
+{
+    if (!air_replaying(a)) {
+        return false;
+    }
+    air_replay_exp_t e;
+    const air_state_t *st = &a->st;
+    if (st->n_rec && air_replay_expected(a->replay_data, st->rec[st->n_rec - 1].seq, &e)) {
+        exp_words(&e, out, cap);
+    } else {
+        snprintf(out, cap, st->n_rec ? "not in the recording" : "no record yet");
+    }
+    return true;
 }
 
 static void store(air_t *a, uint32_t seq, uint16_t glucose, uint16_t g0)
@@ -893,7 +916,9 @@ static void app_info(air_t *a, int c, const uint8_t *p, size_t n, int64_t now)
     put16(f + 11, 10000);   /* AdcInterval: 10 s, in ms (Juggluco compares /5000 in seconds) */
     f[30] = 0;              /* QcResultFlag */
     f[31] = check;          /* KeyCheckResult (read from software 1.5) */
-    send(a, c, AIR_CHR_CONTROL, f, sizeof f);
+    /* From software 1.5 the vendor app 1.2.18 reads on to byte 40 (values it
+     * only logs: zero here); before 1.5 the answer ends at byte 29. */
+    send(a, c, AIR_CHR_CONTROL, f, st->sw >= 15 ? AIR_APPINFO_LEN : AIR_APPINFO_LEN_OLD);
 }
 
 static void start_info(air_t *a, int c, const uint8_t *p, size_t n, int64_t now)
