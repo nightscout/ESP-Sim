@@ -972,6 +972,20 @@ static void test_replay_loader(void)
           e.cal == AIR_CAL_WARM_UP);
     CHECK(air_replay_expected(&r, 2, &e) && e.kind == AIR_EXP_ABOVE && e.cal == AIR_CAL_ALLOWED);
     CHECK(!air_replay_expected(&r, 0, &e) && !air_replay_expected(&r, RP_COUNT + 1, &e));
+    /* A panel shows the recording's value for the newest record, not the
+     * glucose model's (120 here); nothing of the kind when not replaying. */
+    char shown[24];
+    static air_replay_t rs;
+    fresh();
+    CHECK(!air_shown_now(&A, shown, sizeof shown));
+    CHECK(air_replay_open(&rs, v2, n2));
+    air_set_replay_data(&A, &rs);
+    CHECK(air_start_replay(&A, 2));
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "no record yet") == 0);
+    air_add_reading(&A, 2, 120);
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "101 mg/dL") == 0);
+    air_add_reading(&A, 3, 120);
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "above range") == 0);
     CHECK(!air_replay_open(&r, v2, n2 - 1)); /* the expected block cut short */
     CHECK(!air_replay_open(&r, v2, n));      /* a version 2 header with no expected block */
     CHECK(strcmp(air_cal_name(AIR_CAL_NOT_STEADY), "not now: not steady") == 0);
@@ -992,6 +1006,10 @@ static void test_replay(void)
     CHECK(A.st.n_rec == 0);
     air_add_reading(&A, 11, 120);
     CHECK(A.st.n_rec == 10 && A.st.rec[0].seq == 1 && A.st.rec[9].seq == 10);
+    /* What a panel shows for a replaying Air: never the glucose model's 120.
+     * This version 1 recording does not say what an app should show. */
+    char shown[24];
+    CHECK(air_shown_now(&A, shown, sizeof shown) && strcmp(shown, "not in the recording") == 0);
     CHECK(A.st.rec[0].t == (uint32_t)(A.st.activated + 300) && A.st.rec[9].t == (uint32_t)(A.st.activated + 3000));
     /* The sensor info: the recording's 434 bytes first, so the 72/157/205
      * copy rebuilds them; then a good CRC. */

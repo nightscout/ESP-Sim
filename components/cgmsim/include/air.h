@@ -291,6 +291,13 @@ bool air_start_replay(air_t *a, uint16_t ahead);
 bool air_replaying(const air_t *a);
 void air_reset(air_t *a);                           /* CD 02 to the link, and the bond forgotten */
 size_t air_status_json(const air_t *a, char *out, size_t cap); /* an object, no key material */
+/* What this Air is sending, in words, while it replays a recording: what an
+ * app's calculation should show for the newest record ("261 mg/dL", "below
+ * range", ...), or "not in the recording". False when it is not replaying:
+ * then the glucose model's value is what the raw values are made from. A
+ * panel or screen shows this in place of the model's glucose, which a replay
+ * does not send. */
+bool air_shown_now(const air_t *a, char *out, size_t cap);
 const char *air_bond_name(air_bond_t b);
 
 /* ---- exposed for tests ------------------------------------------------------ */

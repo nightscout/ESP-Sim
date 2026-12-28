@@ -558,6 +558,21 @@ static const char *exp_words(const air_replay_exp_t *e, char *out, size_t cap)
     return out;
 }
 
+bool air_shown_now(const air_t *a, char *out, size_t cap)
+{
+    if (!air_replaying(a)) {
+        return false;
+    }
+    air_replay_exp_t e;
+    const air_state_t *st = &a->st;
+    if (st->n_rec && air_replay_expected(a->replay_data, st->rec[st->n_rec - 1].seq, &e)) {
+        exp_words(&e, out, cap);
+    } else {
+        snprintf(out, cap, st->n_rec ? "not in the recording" : "no record yet");
+    }
+    return true;
+}
+
 static void store(air_t *a, uint32_t seq, uint16_t glucose, uint16_t g0)
 {
     air_state_t *st = &a->st;

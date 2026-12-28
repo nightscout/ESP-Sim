@@ -655,6 +655,14 @@ the app's calculation uses; nothing of it is sent to the sensor. The synthetic
 values (no recording) come from a made-up mapping, not the sensor's own
 calculation, so an app's numbers will not match the panel's glucose then.
 
+**What the panel shows.** While the Air replays a recording, the panel's large
+value, the overview and the board's screen show what an app should show for the
+newest record of the recording, not the glucose model's value: the model's
+number is not sent then, and the two differ. The panel also draws the simulated
+sensor's **package code** (a GS1 data matrix with its serial, PIN, the sensor
+info's expiry and a made-up sensor code), so an app's setup can scan it instead
+of having the serial and PIN typed. It needs a 12-character serial.
+
 Its JSON API is the CGM's (`GET /cgm/status`, `POST /cgm/command`):
 `{"command": "cgmNew", "kind": 10, "serial": "", "pin": 123456}` (add `"replay": true, "ahead": 0`
 to replay the built-in recording),

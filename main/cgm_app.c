@@ -221,7 +221,8 @@ bool cgm_app_display_status(sim_status_t *s)
     uint16_t glucose = 0;
     char id[sizeof cgm.st.id];
     uint32_t pin = 0;
-    bool ended = false;
+    bool ended = false, replaying = false;
+    char shown[24] = "";
     LOCKED({
         kind = cgm.st.kind;
         memcpy(id, cgm.st.id, sizeof id);
@@ -239,6 +240,9 @@ bool cgm_app_display_status(sim_status_t *s)
             }
             pin = air.st.pin;
             ended = air.st.ended;
+            /* A replay sends the recording, not the glucose model: show what
+             * an app should show for it. */
+            replaying = air_shown_now(&air, shown, sizeof shown);
         }
     });
     if (kind == CGM_OFF) {
@@ -278,6 +282,8 @@ bool cgm_app_display_status(sim_status_t *s)
         snprintf(s->state, sizeof s->state, "signal loss");
     } else if (w) {
         snprintf(s->state, sizeof s->state, "%s", w);
+    } else if (replaying) {
+        snprintf(s->state, sizeof s->state, "%s", shown);
     } else if (glucose) {
         snprintf(s->state, sizeof s->state, "%u mg/dL", glucose);
     } else {
